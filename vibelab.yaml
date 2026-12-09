@@ -1,0 +1,60 @@
+# PICO Vibe Lab 发布配置（基于 pico-release-cli-cn init 模板生成）
+# 在 GitHub 建仓并确认 repo_url / repo_visibility 后，执行：
+#   1. pico-cli auth login
+#   2. pico-release-cli-cn --json add
+#   3. git add -A && git commit -m "chore(release): prepare VibeLab V1.0.0" && git push
+#   4. pico-release-cli-cn --json commit   （打开返回的 preview_url 预览并勾选协议）
+#   5. pico-release-cli-cn --json push --wait --interval 10s --timeout 30m
+
+app:
+  # 首次执行 pico-release-cli-cn add 时由平台自动分配并回填
+  id: "7717182162461671424"
+  name: "HomeNAS 空间影院"
+  slogan: "局域网直连电脑与本机影音库，真 16K 实景巨幕与实时 2D→3D 空间影院"
+  description: |-
+    HomeNAS 空间影院是一款基于 PICO Spatial SDK 6.3 打造的原生空间影院与局域网个人媒体库应用，让你在 PICO 头显中无需拷贝大体积影片，无线畅看电脑硬盘与头显本机的高清视频、照片、音频与文档。
+
+    【核心亮点】
+    1. 真 16K 实景沉浸影院：内置真实透视、暗黑影院、蔚蓝海湾、梅里金山（卡瓦格博 6740m 偏侧拔地而起不挡巨幕）、暖阳草原、璀璨银河、静湖星夜 7 大观影空间。
+    2. 眼动/头追注视点显存优化：结合 PICO EyeTrackingProvider（授权后启用，未授权自动无缝回退 HMDTrackingProvider 头追），以 4K 完整外球配合可复用 3072×2048 局部 16K 动态补丁，场景贴图显存由 288 MB 降至约 56–80 MB（节省约 72%–81%），全景严格固定在世界空间绝不随头晃动。
+    3. 纯端侧 GPU 实时 2D→3D 双眼视差：支持影院弧幕/立体平面/平面 2D，实时调节立体深度与汇聚出屏，兼容原生左右 SBS / 上下 TB 3D 片源；支持硬软解无缝切换、HDR 影院增强、60/72fps 补帧、FFmpeg 杜比多声道空间音频下混、内嵌 PGS 图形字幕与外挂 SRT/ASS 字幕。
+    4. 内置零依赖电脑端一键部署包：应用登录页与侧边栏显著位置支持一键导出 HomeNAS-PC-Server.zip 到头显 Download 目录，通过 USB 数据线或 QQ/微信传到电脑后，解压双击即可自动放行 8080 端口并生成随机 6 位局域网访问密码（Windows 免装 Python 零依赖运行，同时兼容 macOS/Linux）。
+  tags:
+    - vibelab_server_vibe_app_tag_media_entertainment
+  category: application
+  icon: assets/icon.jpg
+  landscape: assets/landscape.png
+  detail_images:
+    - assets/detail-1.png
+    - assets/detail-2.png
+    - assets/detail-3.png
+    - assets/detail-4.png
+    - assets/detail-5.png
+  videos: []
+
+version:
+  name: "V1.0.0"
+  notes: |-
+    V1.0.0 首发版本：
+    - 完整支持电脑局域网 HomeNAS 与头显本机文件双源浏览、搜索、缩略图与断点续播记忆
+    - 新增内置零依赖电脑端一键部署包（导出至 Download，解压双击自动放行 8080 端口并随机生成访问密码）
+    - 新增 7 大影院空间与 5 大实景全景（蔚蓝海湾 4:4:4 无色块精校、梅里雪山十三峰日照金山等）
+    - 新增结合 PICO 眼动追踪 / 头追的动态注视点 16K 天空盒补丁，显存占用降低 72%–81%
+    - 支持纯端侧 GPU 实时 2D→3D、影院弧幕、Dolby/DTS 空间音频下混及 PGS/SRT/ASS 字幕
+  review_notes: |-
+    1. 无需电脑端即可体验：登录页点击「离线浏览头显本地文件」可直接浏览与播放头显本地视频/图片/音频。
+    2. 体验电脑端局域网串流：在登录页右侧点击「一键保存电脑端安装包到 Download」，导出 HomeNAS-PC-Server.zip 后传到任意 Windows/macOS/Linux 电脑解压，双击「双击一键启动_HomeNAS.bat」即可自动放行 8080 端口并打印局域网地址与随机 6 位访问密码。
+    3. 眼动追踪权限为可选增强：未授权时自动使用 HMD 头追实现注视点省显存，授权后自动升级为眼动追踪。
+
+build:
+  repo_url: "https://github.com/leeyuanxia/NASforPico"
+  repo_visibility: "public"
+  tech_stack: android_spatial
+  ai_tool: Antigravity
+  ai_model: Gemini
+  features:
+    - eye_tracking
+    - hand_tracking
+    - controller_support
+    - mixed_reality
+  teammates: []

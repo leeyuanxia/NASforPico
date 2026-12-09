@@ -1,0 +1,45 @@
+# Gradle files
+.gradle/
+build/
+
+# Local configuration file (sdk path, etc)
+local.properties
+
+# Log/OS Files
+*.log
+.DS_Store
+
+# Android Studio generated files and folders
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+output.json
+
+# IntelliJ
+*.iml
+.idea/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Keystore files
+*.jks
+*.keystore
+
+# Google Services (e.g. APIs or Firebase)
+google-services.json
+
+# Android Profiling
+*.hprof
+.kotlin/
+.vibelab/
+
+# VibeLab local publishing media workspace (never commit; app/src/main/assets/ stays tracked)
+/assets/
+
+# Separate mobile Flutter client workspace (not part of PICO Spatial cloud build)
+/mobile_flutter/
+
+# Runtime-generated local PC server credentials
+pc_server/homenas_config.json

@@ -1,0 +1,1228 @@
+package com.homenas.pico.state
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.homenas.pico.data.AudioTrackOption
+import com.homenas.pico.data.BrowseSource
+import com.homenas.pico.data.CinemaEnvironment
+import com.homenas.pico.data.CinemaPreset
+import com.homenas.pico.data.DecoderMode
+import com.homenas.pico.data.Display3DMode
+import com.homenas.pico.data.FileKind
+import com.homenas.pico.data.FrameInterpMode
+import com.homenas.pico.data.HdrMode
+import com.homenas.pico.data.LocalFileRepository
+import com.homenas.pico.data.MediaFilter
+import com.homenas.pico.data.NasApiClient
+import com.homenas.pico.data.NasAuthExpiredException
+import com.homenas.pico.data.NasConfigStore
+import com.homenas.pico.data.NasCrumb
+import com.homenas.pico.data.NasDrive
+import com.homenas.pico.data.NasEntry
+import com.homenas.pico.data.NasQuickLink
+import com.homenas.pico.data.PLAYBACK_SPEEDS
+import com.homenas.pico.data.PlayLoopMode
+import com.homenas.pico.data.SortField
+import com.homenas.pico.data.SpatialAudioModePref
+import com.homenas.pico.data.StereoStyle
+import com.homenas.pico.data.SubtitleSizePref
+import com.homenas.pico.data.SubtitleTrackOption
+import com.homenas.pico.data.ThumbnailCache
+import com.homenas.pico.data.VideoBookmark
+import com.homenas.pico.data.VideoInputFormat
+import com.homenas.pico.data.ViewMode
+import com.homenas.pico.data.ViewerPresentation
+import com.homenas.pico.data.formatDurationMs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Shared process-wide reactive state coordinating `NasMainWindow` (Planar),
+ * `NasMedia3DVolume` (Volumetric), and `NasCinema3DStage` (Immersive Stage).
+ * Enforces single-owner video playback so container transitions transfer playback
+ * seamlessly without duplicate audio streams.
+ */
+object NasAppStore {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var appContext: Context
+    private lateinit var config: NasConfigStore
+    val api: NasApiClient = NasApiClient()
+    private var initialized = false
+
+    // -- Connection & Auth ------------------------------------------------
+    var serverUrl by mutableStateOf(NasConfigStore.DEFAULT_SERVER_URL)
+    var trustSelfSignedLan by mutableStateOf(true)
+    var isCheckingAuth by mutableStateOf(true)
+    var isAuthed by mutableStateOf(false)
+    var isLoggingIn by mutableStateOf(false)
+    var loginError by mutableStateOf<String?>(null)
+    var pingStatus by mutableStateOf<String?>(null)
+    var pingOk by mutableStateOf<Boolean?>(null)
+    var hostName by mutableStateOf("HomeNAS")
+    var readonly by mutableStateOf(false)
+
+    // -- File Browser -----------------------------------------------------
+    var browseSource by mutableStateOf(BrowseSource.NAS)
+    var localHasAllFilesAccess by mutableStateOf(false)
+    var localHasMediaPermission by mutableStateOf(false)
+    val isLocalMode: Boolean get() = browseSource == BrowseSource.LOCAL
+    val canShowBrowser: Boolean get() = isAuthed || browseSource == BrowseSource.LOCAL
+
+    var drives by mutableStateOf<List<NasDrive>>(emptyList())
+    var quickLinks by mutableStateOf<List<NasQuickLink>>(emptyList())
+    var currentPath by mutableStateOf("")
+    var parentPath by mutableStateOf("")
+    var crumbs by mutableStateOf<List<NasCrumb>>(emptyList())
+    var rawEntries by mutableStateOf<List<NasEntry>>(emptyList())
+    var totalSizeText by mutableStateOf("")
+    var isLoadingList by mutableStateOf(false)
+    var listError by mutableStateOf<String?>(null)
+
+    var sortField by mutableStateOf(SortField.NAME)
+    var sortDesc by mutableStateOf(false)
+    var viewMode by mutableStateOf(ViewMode.GRID)
+    var mediaFilter by mutableStateOf(MediaFilter.ALL)
+
+    var searchQuery by mutableStateOf("")
+    var activeSearchTerm by mutableStateOf("")
+    var isSearching by mutableStateOf(false)
+    var searchTruncated by mutableStateOf(false)
+    private var searchJob: Job? = null
+    private var listJob: Job? = null
+
+    val visibleEntries: List<NasEntry>
+        get() = if (mediaFilter == MediaFilter.ALL) rawEntries else rawEntries.filter { mediaFilter.matches(it) }
+
+    // -- Text Preview Modal -----------------------------------------------
+    var textPreviewEntry by mutableStateOf<NasEntry?>(null)
+    var textPreviewContent by mutableStateOf("")
+    var textPreviewTruncated by mutableStateOf(false)
+    var textPreviewLoading by mutableStateOf(false)
+    var textPreviewError by mutableStateOf<String?>(null)
+
+    // -- Inline Audio Player ----------------------------------------------
+    var audioEntry by mutableStateOf<NasEntry?>(null)
+    var audioPlaying by mutableStateOf(false)
+    var audioBuffering by mutableStateOf(false)
+    var audioPositionMs by mutableLongStateOf(0L)
+    var audioDurationMs by mutableLongStateOf(0L)
+    var audioError by mutableStateOf<String?>(null)
+    private var audioPlayer: MediaPlayer? = null
+    private var audioTickJob: Job? = null
+
+    // -- Media Viewer & On-Device Real-Time Binocular 2D->3D State --------
+    var mediaPlaylist by mutableStateOf<List<NasEntry>>(emptyList())
+    var currentMediaIndex by mutableIntStateOf(-1)
+    var viewerPresentation by mutableStateOf(ViewerPresentation.NONE)
+
+    val activeMedia: NasEntry?
+        get() = mediaPlaylist.getOrNull(currentMediaIndex)
+
+    var display3DMode by mutableStateOf(Display3DMode.STEREO_FLAT)
+    var stereoStyle by mutableStateOf(StereoStyle.SMART_PARALLAX)
+    var stereoStrength by mutableFloatStateOf(NasConfigStore.DEFAULT_STEREO_STRENGTH)
+    var convergence by mutableFloatStateOf(NasConfigStore.DEFAULT_CONVERGENCE)
+    var swapEyes by mutableStateOf(false)
+    var videoInputFormat by mutableStateOf(VideoInputFormat.MONO_2D)
+
+    // Hidden by default to prevent accidental eye-gaze / pinch touches during viewing
+    var showStereoTunePanel by mutableStateOf(false)
+    var showStageTunePanel by mutableStateOf(false)
+    var showMediaTechPanel by mutableStateOf(false)
+    var showCinemaPlaylist by mutableStateOf(false)
+    /** Hides ALL control/title UI windows leaving ONLY the video/image screen (tap screen to restore). */
+    var cinemaHudHidden by mutableStateOf(false)
+
+    // Pro video/audio playback engine preferences (Media3 ExoPlayer + FFmpeg Dolby + PICO Spatial Audio)
+    var decoderMode by mutableStateOf(DecoderMode.AUTO)
+    var hdrMode by mutableStateOf(HdrMode.AUTO)
+    var spatialAudioMode by mutableStateOf(SpatialAudioModePref.CINEMA_SURROUND)
+    var frameInterpMode by mutableStateOf(FrameInterpMode.SMOOTH_60)
+    var dialogueBoost by mutableStateOf(false)
+
+    // Live audio/video hardware telemetry badges
+    var activeAudioTracks by mutableStateOf<List<AudioTrackOption>>(emptyList())
+    var activeSubtitleTracks by mutableStateOf<List<SubtitleTrackOption>>(emptyList())
+    var subtitlesEnabled by mutableStateOf(true)
+    var subtitleSize by mutableStateOf(SubtitleSizePref.MEDIUM)
+    var activeVideoDecoderName by mutableStateOf("")
+    var activeAudioDecoderName by mutableStateOf("")
+    var activeHdrLabel by mutableStateOf("")
+    var activeSpatialAudioLabel by mutableStateOf("")
+    var activeSubtitleLabel by mutableStateOf("")
+
+    // Real-time GPU image zoom & pan (1.0x..4.0x)
+    var imageZoom by mutableFloatStateOf(1.0f)
+    var imagePanX by mutableFloatStateOf(0f)
+    var imagePanY by mutableFloatStateOf(0f)
+
+    // Video speed, loop mode & photo slideshow
+    var playbackSpeed by mutableFloatStateOf(1.0f)
+    var playLoopMode by mutableStateOf(PlayLoopMode.LIST_NEXT)
+    var slideshowEnabled by mutableStateOf(false)
+    var slideshowIntervalSec by mutableIntStateOf(5)
+
+    // Stage cinema parameters
+    var cinemaEnvironment by mutableStateOf(CinemaEnvironment.DARKROOM)
+    var foveatedSkyEnabled by mutableStateOf(true)
+    var activeSkyTierLabel by mutableStateOf("")
+    var eyeTrackingGranted by mutableStateOf(false)
+    var eyeTrackingSupported by mutableStateOf(true)
+    var eyeTrackingPermNonce by mutableIntStateOf(0)
+    var cinemaPreset by mutableStateOf(CinemaPreset.THEATER)
+    var cinemaScale by mutableFloatStateOf(CinemaPreset.THEATER.scale)
+    var cinemaDistance by mutableFloatStateOf(CinemaPreset.THEATER.distance)
+    var cinemaHeightOffset by mutableFloatStateOf(CinemaPreset.THEATER.heightOffset)
+    var cinemaTiltDeg by mutableFloatStateOf(CinemaPreset.THEATER.tiltDeg)
+    var roomDimming by mutableFloatStateOf(CinemaPreset.THEATER.dimming)
+
+    // Live playback & telemetry shared across container views
+    var resumePositionMs by mutableLongStateOf(0L)
+    var videoWantPlaying by mutableStateOf(true)
+    var videoMuted by mutableStateOf(false)
+    var resetAngleNonce by mutableIntStateOf(0)
+    var stereoStatusText by mutableStateOf("实时双眼视差")
+
+    var toastMessage by mutableStateOf<String?>(null)
+    var showPcDeployGuide by mutableStateOf(false)
+    private var toastJob: Job? = null
+
+    fun init(context: Context) {
+        if (initialized) return
+        initialized = true
+        appContext = context.applicationContext
+        config = NasConfigStore(appContext)
+        serverUrl = config.serverUrl
+        trustSelfSignedLan = config.trustSelfSignedLan
+        stereoStrength = config.stereoStrength
+        convergence = config.convergence
+        stereoStyle = config.stereoStyle
+        swapEyes = config.swapEyes
+        display3DMode = config.display3DMode
+        viewMode = config.viewMode
+        sortField = config.sortField
+        sortDesc = config.sortDesc
+        mediaFilter = config.mediaFilter
+        playLoopMode = config.playLoopMode
+        playbackSpeed = config.playbackSpeed
+        videoMuted = config.videoMuted
+        slideshowIntervalSec = config.slideshowIntervalSec
+        val savedPreset = config.cinemaPreset
+        cinemaPreset = savedPreset
+        cinemaEnvironment = config.cinemaEnvironment
+        foveatedSkyEnabled = config.foveatedSkyEnabled
+        cinemaScale = config.cinemaScale
+        cinemaDistance = config.cinemaDistance
+        cinemaHeightOffset = config.cinemaHeightOffset
+        cinemaTiltDeg = config.cinemaTiltDeg
+        roomDimming = config.roomDimming
+        decoderMode = config.decoderMode
+        hdrMode = config.hdrMode
+        spatialAudioMode = config.spatialAudioMode
+        frameInterpMode = config.frameInterpMode
+        dialogueBoost = config.dialogueBoost
+        subtitlesEnabled = config.subtitlesEnabled
+        subtitleSize = config.subtitleSize
+
+        api.baseUrl = serverUrl
+        api.sessionToken = config.sessionToken
+        api.trustSelfSignedLan = trustSelfSignedLan
+        localHasAllFilesAccess = LocalFileRepository.hasAllFilesAccess()
+        localHasMediaPermission = LocalFileRepository.hasAnyMediaPermission(appContext)
+
+        checkExistingSession()
+    }
+
+    fun showToast(msg: String) {
+        toastJob?.cancel()
+        toastMessage = msg
+        toastJob = scope.launch {
+            delay(2800)
+            if (toastMessage == msg) toastMessage = null
+        }
+    }
+
+    fun updateServerUrl(raw: String) {
+        serverUrl = raw
+        pingStatus = null
+        pingOk = null
+        loginError = null
+    }
+
+    fun updateTrustSelfSigned(enabled: Boolean) {
+        trustSelfSignedLan = enabled
+        config.trustSelfSignedLan = enabled
+        api.trustSelfSignedLan = enabled
+    }
+
+    fun testConnection() {
+        val normalized = NasConfigStore.normalizeBaseUrl(serverUrl)
+        serverUrl = normalized
+        api.baseUrl = normalized
+        pingStatus = "正在连接 $normalized ..."
+        pingOk = null
+        scope.launch {
+            val res = api.ping(normalized)
+            res.onSuccess { (ver, ms) ->
+                pingOk = true
+                pingStatus = "连接成功 · HomeNAS v$ver (${ms}ms)"
+            }.onFailure { err ->
+                pingOk = false
+                pingStatus = "连接失败：${friendlyNetworkError(err)}"
+            }
+        }
+    }
+
+    fun checkExistingSession() {
+        isCheckingAuth = true
+        loginError = null
+        val token = config.sessionToken
+        if (token.isBlank()) {
+            isAuthed = false
+            isCheckingAuth = false
+            return
+        }
+        api.baseUrl = NasConfigStore.normalizeBaseUrl(serverUrl)
+        api.sessionToken = token
+        scope.launch {
+            val res = api.me()
+            res.onSuccess { me ->
+                readonly = me.readonly
+                if (me.authed) {
+                    isAuthed = true
+                    if (browseSource == BrowseSource.NAS) {
+                        loadRootsAndInitialFolder()
+                    }
+                } else {
+                    config.clearSession()
+                    api.sessionToken = ""
+                    isAuthed = false
+                }
+            }.onFailure {
+                isAuthed = false
+                pingOk = false
+                pingStatus = "未能自动连接：${friendlyNetworkError(it)}"
+            }
+            isCheckingAuth = false
+        }
+    }
+
+    fun login(password: String) {
+        val pw = password.trim()
+        if (pw.isEmpty()) {
+            loginError = "请输入访问密码"
+            return
+        }
+        val normalized = NasConfigStore.normalizeBaseUrl(serverUrl)
+        serverUrl = normalized
+        config.serverUrl = normalized
+        api.baseUrl = normalized
+        api.trustSelfSignedLan = trustSelfSignedLan
+
+        isLoggingIn = true
+        loginError = null
+        scope.launch {
+            val res = api.login(pw)
+            res.onSuccess { token ->
+                config.sessionToken = token
+                ThumbnailCache.clear()
+                browseSource = BrowseSource.NAS
+                isAuthed = true
+                loginError = null
+                pingOk = true
+                pingStatus = "已连接"
+                loadRootsAndInitialFolder()
+            }.onFailure { err ->
+                loginError = friendlyNetworkError(err)
+            }
+            isLoggingIn = false
+        }
+    }
+
+    fun logout() {
+        stopAudio()
+        closeViewer()
+        textPreviewEntry = null
+        scope.launch {
+            api.logout()
+            config.clearSession()
+            ThumbnailCache.clear()
+            isAuthed = false
+            browseSource = BrowseSource.NAS
+            drives = emptyList()
+            quickLinks = emptyList()
+            rawEntries = emptyList()
+            crumbs = emptyList()
+            currentPath = ""
+            activeSearchTerm = ""
+            searchQuery = ""
+        }
+    }
+
+    private fun handleAuthExpired(msg: String? = null) {
+        stopAudio()
+        closeViewer()
+        config.clearSession()
+        api.sessionToken = ""
+        isAuthed = false
+        loginError = msg ?: "登录状态已失效，请重新输入密码"
+    }
+
+    fun switchBrowseSource(source: BrowseSource) {
+        if (source == browseSource) {
+            if (source == BrowseSource.LOCAL && drives.isEmpty()) {
+                loadLocalRootsAndInitialFolder()
+            }
+            return
+        }
+        searchJob?.cancel()
+        listJob?.cancel()
+        textPreviewEntry = null
+        activeSearchTerm = ""
+        searchQuery = ""
+        searchTruncated = false
+        isSearching = false
+        listError = null
+
+        if (initialized && currentPath.isNotBlank()) {
+            if (browseSource == BrowseSource.NAS) {
+                config.lastPath = currentPath
+            } else {
+                config.lastLocalPath = currentPath
+            }
+        }
+
+        browseSource = source
+        drives = emptyList()
+        quickLinks = emptyList()
+        rawEntries = emptyList()
+        crumbs = emptyList()
+        currentPath = ""
+        parentPath = ""
+        totalSizeText = ""
+        isLoadingList = false
+
+        if (source == BrowseSource.LOCAL) {
+            loadLocalRootsAndInitialFolder()
+        } else if (isAuthed) {
+            loadRootsAndInitialFolder()
+        }
+    }
+
+    fun openLocalModeFromLogin() {
+        switchBrowseSource(BrowseSource.LOCAL)
+    }
+
+    fun returnToLoginFromLocal() {
+        searchJob?.cancel()
+        listJob?.cancel()
+        textPreviewEntry = null
+        if (initialized && browseSource == BrowseSource.LOCAL && currentPath.isNotBlank()) {
+            config.lastLocalPath = currentPath
+        }
+        browseSource = BrowseSource.NAS
+        activeSearchTerm = ""
+        searchQuery = ""
+        listError = null
+        isLoadingList = false
+        if (isAuthed) {
+            loadRootsAndInitialFolder()
+        }
+    }
+
+    fun refreshLocalPermissionState(reloadIfChanged: Boolean = false) {
+        if (!initialized) return
+        val newAll = LocalFileRepository.hasAllFilesAccess()
+        val newMedia = LocalFileRepository.hasAnyMediaPermission(appContext)
+        val changed = newAll != localHasAllFilesAccess || newMedia != localHasMediaPermission
+        localHasAllFilesAccess = newAll
+        localHasMediaPermission = newMedia
+        if (reloadIfChanged && changed && isLocalMode) {
+            loadLocalRootsAndInitialFolder(keepCurrentPath = true)
+        }
+    }
+
+    fun loadLocalRootsAndInitialFolder(keepCurrentPath: Boolean = false) {
+        if (!initialized) return
+        listJob?.cancel()
+        searchJob?.cancel()
+        localHasAllFilesAccess = LocalFileRepository.hasAllFilesAccess()
+        localHasMediaPermission = LocalFileRepository.hasAnyMediaPermission(appContext)
+        isLoadingList = true
+        listError = null
+        val prevPath = if (keepCurrentPath) currentPath else ""
+        listJob = scope.launch {
+            val r = LocalFileRepository.loadRoots(appContext)
+            if (browseSource != BrowseSource.LOCAL) return@launch
+            drives = r.drives
+            quickLinks = r.quick
+            hostName = r.host
+            readonly = true
+
+            val saved = config.lastLocalPath
+            val target = when {
+                prevPath.isNotBlank() && java.io.File(prevPath).isDirectory -> prevPath
+                saved.isNotBlank() && java.io.File(saved).isDirectory -> saved
+                r.drives.isNotEmpty() -> r.drives.first().path
+                r.quick.isNotEmpty() -> r.quick.first().path
+                else -> ""
+            }
+            if (target.isNotBlank()) {
+                openFolder(target, fallbackOnMissing = true)
+            } else {
+                isLoadingList = false
+                listError = "未检测到可用的头显本地存储目录"
+            }
+        }
+    }
+
+    fun loadRootsAndInitialFolder() {
+        val expectedSource = BrowseSource.NAS
+        scope.launch {
+            val res = api.roots()
+            if (browseSource != expectedSource) return@launch
+            res.onSuccess { r ->
+                drives = r.drives
+                quickLinks = r.quick
+                hostName = r.host.ifBlank { "HomeNAS" }
+                readonly = r.readonly
+
+                val saved = config.lastPath
+                val target = when {
+                    saved.isNotBlank() -> saved
+                    r.quick.isNotEmpty() -> r.quick.first().path
+                    r.drives.isNotEmpty() -> r.drives.first().path
+                    else -> ""
+                }
+                if (target.isNotBlank()) {
+                    openFolder(target, fallbackOnMissing = true)
+                }
+            }.onFailure { err ->
+                if (err is NasAuthExpiredException) {
+                    handleAuthExpired(err.message)
+                } else {
+                    listError = "加载磁盘列表失败：${friendlyNetworkError(err)}"
+                }
+            }
+        }
+    }
+
+    fun openFolder(path: String, fallbackOnMissing: Boolean = false) {
+        if (path.isBlank()) return
+        val expectedSource = browseSource
+        searchJob?.cancel()
+        listJob?.cancel()
+        activeSearchTerm = ""
+        searchQuery = ""
+        searchTruncated = false
+        isSearching = false
+        isLoadingList = true
+        listError = null
+
+        listJob = scope.launch {
+            val res = if (expectedSource == BrowseSource.LOCAL) {
+                val rootPairs = drives.map { it.path to it.label.ifBlank { it.name } }
+                    .ifEmpty { listOf(LocalFileRepository.primaryStoragePath() to "头显内置存储") }
+                LocalFileRepository.list(
+                    path = path,
+                    rootPaths = rootPairs,
+                    sort = sortField,
+                    desc = sortDesc,
+                )
+            } else {
+                api.list(path, sort = sortField, desc = sortDesc)
+            }
+            if (browseSource != expectedSource) return@launch
+            res.onSuccess { data ->
+                currentPath = data.path
+                parentPath = data.parent
+                crumbs = data.crumbs
+                rawEntries = data.entries
+                totalSizeText = data.totalSizeText
+                readonly = data.readonly
+                if (expectedSource == BrowseSource.LOCAL) {
+                    config.lastLocalPath = data.path
+                } else {
+                    config.lastPath = data.path
+                }
+                isLoadingList = false
+            }.onFailure { err ->
+                isLoadingList = false
+                if (err is NasAuthExpiredException && expectedSource == BrowseSource.NAS) {
+                    handleAuthExpired(err.message)
+                } else if (fallbackOnMissing) {
+                    val fb = if (expectedSource == BrowseSource.LOCAL) {
+                        quickLinks.lastOrNull()?.path ?: drives.firstOrNull()?.path
+                    } else {
+                        quickLinks.firstOrNull()?.path ?: drives.firstOrNull()?.path
+                    }
+                    if (fb != null && !fb.equals(path, ignoreCase = true)) {
+                        openFolder(fb, fallbackOnMissing = false)
+                    } else {
+                        listError = friendlyNetworkError(err)
+                    }
+                } else {
+                    listError = friendlyNetworkError(err)
+                }
+            }
+        }
+    }
+
+    fun refreshCurrentFolder() {
+        if (isLocalMode) {
+            refreshLocalPermissionState(reloadIfChanged = false)
+        }
+        if (activeSearchTerm.isNotBlank()) {
+            submitSearch(activeSearchTerm)
+        } else if (currentPath.isNotBlank()) {
+            openFolder(currentPath)
+        } else if (isLocalMode) {
+            loadLocalRootsAndInitialFolder()
+        } else {
+            loadRootsAndInitialFolder()
+        }
+    }
+
+    fun goUp() {
+        if (activeSearchTerm.isNotBlank()) {
+            clearSearch()
+        } else if (parentPath.isNotBlank()) {
+            openFolder(parentPath)
+        }
+    }
+
+    fun updateSort(field: SortField) {
+        if (sortField == field) {
+            sortDesc = !sortDesc
+        } else {
+            sortField = field
+            sortDesc = field == SortField.TIME || field == SortField.SIZE
+        }
+        config.sortField = sortField
+        config.sortDesc = sortDesc
+        if (activeSearchTerm.isBlank() && currentPath.isNotBlank()) {
+            openFolder(currentPath)
+        }
+    }
+
+    fun toggleSortOrder() {
+        sortDesc = !sortDesc
+        config.sortDesc = sortDesc
+        if (activeSearchTerm.isBlank() && currentPath.isNotBlank()) {
+            openFolder(currentPath)
+        }
+    }
+
+    fun updateMediaFilter(filter: MediaFilter) {
+        mediaFilter = filter
+        config.mediaFilter = filter
+    }
+
+    fun toggleViewMode() {
+        viewMode = if (viewMode == ViewMode.GRID) ViewMode.LIST else ViewMode.GRID
+        config.viewMode = viewMode
+    }
+
+    fun updateSearchInput(text: String) {
+        searchQuery = text
+        if (text.isBlank() && activeSearchTerm.isNotBlank()) {
+            clearSearch()
+        }
+    }
+
+    fun submitSearch(query: String = searchQuery) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            clearSearch()
+            return
+        }
+        val base = currentPath.ifBlank { drives.firstOrNull()?.path ?: return }
+        val expectedSource = browseSource
+        searchJob?.cancel()
+        listJob?.cancel()
+        activeSearchTerm = q
+        isSearching = true
+        isLoadingList = true
+        listError = null
+        searchJob = scope.launch {
+            val res = if (expectedSource == BrowseSource.LOCAL) {
+                LocalFileRepository.search(base, q, ownPackageName = appContext.packageName)
+            } else {
+                api.search(base, q)
+            }
+            if (browseSource != expectedSource) return@launch
+            res.onSuccess { data ->
+                rawEntries = data.results
+                searchTruncated = data.truncated
+                totalSizeText = "找到 ${data.count} 项" + if (data.truncated) " (已截断)" else ""
+                isLoadingList = false
+                isSearching = false
+            }.onFailure { err ->
+                isLoadingList = false
+                isSearching = false
+                if (err is NasAuthExpiredException && expectedSource == BrowseSource.NAS) {
+                    handleAuthExpired(err.message)
+                } else {
+                    listError = "搜索失败：${friendlyNetworkError(err)}"
+                }
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        searchQuery = ""
+        activeSearchTerm = ""
+        searchTruncated = false
+        isSearching = false
+        if (currentPath.isNotBlank()) {
+            openFolder(currentPath)
+        }
+    }
+
+    // -- Opening Files ----------------------------------------------------
+
+    fun onEntryClicked(
+        entry: NasEntry,
+        launchDirect3DMode: Display3DMode? = null,
+        presentation: ViewerPresentation = ViewerPresentation.INLINE,
+    ) {
+        when {
+            entry.isDir -> openFolder(entry.path)
+            entry.kind == FileKind.IMAGE || entry.kind == FileKind.VIDEO -> {
+                stopAudio()
+                val playlist = visibleEntries.filter { it.isPlayableMedia }.ifEmpty {
+                    rawEntries.filter { it.isPlayableMedia }
+                }
+                val idx = playlist.indexOfFirst { it.path == entry.path }
+                if (idx >= 0) {
+                    mediaPlaylist = playlist
+                    currentMediaIndex = idx
+                } else {
+                    mediaPlaylist = listOf(entry)
+                    currentMediaIndex = 0
+                }
+                restoreVideoBookmarkState(entry)
+                videoWantPlaying = true
+                slideshowEnabled = false
+                resetZoom()
+                showStereoTunePanel = false
+                showStageTunePanel = false
+                showCinemaPlaylist = false
+                cinemaHudHidden = false
+                if (launchDirect3DMode != null) {
+                    set3DMode(launchDirect3DMode)
+                }
+                refreshStereoStatusLabel()
+                viewerPresentation = presentation
+            }
+            entry.kind == FileKind.AUDIO -> playAudio(entry)
+            entry.kind == FileKind.TEXT -> openTextPreview(entry)
+            else -> showToast("暂不支持直接预览 .${entry.ext.ifBlank { "file" }}，支持图片、视频、音频与文本")
+        }
+    }
+
+    fun prevMedia() {
+        if (mediaPlaylist.size <= 1) return
+        jumpToMedia((currentMediaIndex - 1 + mediaPlaylist.size) % mediaPlaylist.size)
+    }
+
+    fun nextMedia() {
+        if (mediaPlaylist.size <= 1) return
+        jumpToMedia((currentMediaIndex + 1) % mediaPlaylist.size)
+    }
+
+    fun jumpToMedia(index: Int) {
+        if (index !in mediaPlaylist.indices) return
+        currentMediaIndex = index
+        val target = mediaPlaylist[index]
+        restoreVideoBookmarkState(target)
+        videoWantPlaying = true
+        resetZoom()
+        refreshStereoStatusLabel()
+    }
+
+    private fun restoreVideoBookmarkState(entry: NasEntry) {
+        if (entry.kind != FileKind.VIDEO || !initialized) {
+            resumePositionMs = 0L
+            videoInputFormat = VideoInputFormat.MONO_2D
+            return
+        }
+        val bm = config.getVideoBookmark(entry.path)
+        if (bm != null && bm.shouldResume) {
+            resumePositionMs = bm.positionMs
+            showToast("已续播至 ${formatDurationMs(bm.positionMs)}")
+        } else {
+            resumePositionMs = 0L
+        }
+        videoInputFormat = bm?.inputFormat ?: VideoInputFormat.MONO_2D
+    }
+
+    fun getVideoBookmark(path: String): VideoBookmark? =
+        if (initialized) config.getVideoBookmark(path) else null
+
+    fun saveVideoBookmark(path: String, bookmark: VideoBookmark) {
+        if (initialized) config.saveVideoBookmark(path, bookmark)
+    }
+
+    fun updateVideoInputFormat(format: VideoInputFormat) {
+        videoInputFormat = format
+        refreshStereoStatusLabel()
+        val cur = activeMedia
+        if (initialized && cur != null && cur.kind == FileKind.VIDEO) {
+            val prev = config.getVideoBookmark(cur.path)
+            config.saveVideoBookmark(
+                cur.path,
+                (prev ?: VideoBookmark(resumePositionMs, 0L)).copy(
+                    positionMs = resumePositionMs.coerceAtLeast(prev?.positionMs ?: 0L),
+                    inputFormat = format,
+                ),
+            )
+        }
+    }
+
+    fun updatePlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        playbackSpeed = clamped
+        if (initialized) config.playbackSpeed = clamped
+    }
+
+    fun updateVideoMuted(muted: Boolean) {
+        videoMuted = muted
+        if (initialized) config.videoMuted = muted
+    }
+
+    fun updateCinemaScale(value: Float) {
+        val c = value.coerceIn(0.6f, 1.70f)
+        cinemaScale = c
+        if (initialized) config.cinemaScale = c
+    }
+
+    fun updateCinemaDistance(value: Float) {
+        val c = value.coerceIn(1.4f, 4.5f)
+        cinemaDistance = c
+        if (initialized) config.cinemaDistance = c
+    }
+
+    fun updateCinemaHeightOffset(value: Float) {
+        val c = value.coerceIn(-0.50f, 1.15f)
+        cinemaHeightOffset = c
+        if (initialized) config.cinemaHeightOffset = c
+    }
+
+    fun updateCinemaTiltDeg(value: Float) {
+        val c = value.coerceIn(-15f, 55f)
+        cinemaTiltDeg = c
+        if (initialized) config.cinemaTiltDeg = c
+    }
+
+    fun setZoom(target: Float) {
+        val z = target.coerceIn(1.0f, 4.0f)
+        imageZoom = if (z < 1.03f) 1.0f else z
+        val maxP = (0.5f - 0.5f / imageZoom).coerceAtLeast(0f)
+        imagePanX = imagePanX.coerceIn(-maxP, maxP)
+        imagePanY = imagePanY.coerceIn(-maxP, maxP)
+    }
+
+    fun zoomBy(delta: Float) = setZoom(imageZoom + delta)
+
+    fun zoomMultiply(factor: Float) = setZoom(imageZoom * factor)
+
+    fun panBy(dx: Float, dy: Float) {
+        if (imageZoom <= 1.01f) return
+        val maxP = (0.5f - 0.5f / imageZoom).coerceAtLeast(0f)
+        imagePanX = (imagePanX + dx).coerceIn(-maxP, maxP)
+        imagePanY = (imagePanY + dy).coerceIn(-maxP, maxP)
+    }
+
+    fun resetZoom() {
+        imageZoom = 1.0f
+        imagePanX = 0f
+        imagePanY = 0f
+    }
+
+    fun cyclePlaybackSpeed() {
+        val idx = PLAYBACK_SPEEDS.indexOfFirst { kotlin.math.abs(it - playbackSpeed) < 0.05f }
+        updatePlaybackSpeed(PLAYBACK_SPEEDS[(idx + 1) % PLAYBACK_SPEEDS.size])
+    }
+
+    fun updatePlayLoopMode(mode: PlayLoopMode) {
+        playLoopMode = mode
+        config.playLoopMode = mode
+    }
+
+    fun cyclePlayLoopMode() {
+        val all = PlayLoopMode.entries
+        updatePlayLoopMode(all[(playLoopMode.ordinal + 1) % all.size])
+    }
+
+    fun applyCinemaPreset(preset: CinemaPreset) {
+        cinemaPreset = preset
+        config.cinemaPreset = preset
+        updateCinemaScale(preset.scale)
+        updateCinemaDistance(preset.distance)
+        updateCinemaHeightOffset(preset.heightOffset)
+        updateCinemaTiltDeg(preset.tiltDeg)
+        // Preserve active photorealistic 360° scenery when switching seat/IMAX/lie-down ergonomics
+        if (!cinemaEnvironment.isPhotoSky) {
+            if (preset == CinemaPreset.LIVING_ROOM) {
+                cinemaEnvironment = CinemaEnvironment.PASSTHROUGH
+                config.cinemaEnvironment = cinemaEnvironment
+            } else if (preset == CinemaPreset.IMAX) {
+                cinemaEnvironment = CinemaEnvironment.DARKROOM
+                config.cinemaEnvironment = cinemaEnvironment
+            }
+            updateRoomDimming(preset.dimming)
+        }
+        set3DMode(preset.mode)
+        triggerResetAngle()
+    }
+
+    fun updateCinemaEnvironment(env: CinemaEnvironment) {
+        cinemaEnvironment = env
+        config.cinemaEnvironment = env
+        updateRoomDimming(env.defaultDimming)
+    }
+
+    fun updateFoveatedSkyEnabled(enabled: Boolean) {
+        if (foveatedSkyEnabled == enabled) return
+        foveatedSkyEnabled = enabled
+        if (initialized) config.foveatedSkyEnabled = enabled
+        showToast(if (enabled) "已开启注视点 16K 省显存模式（节省 ~75% 显存）" else "已切换全静态 16K/8K 场景模式")
+    }
+
+    fun updateSubtitlesEnabled(enabled: Boolean) {
+        subtitlesEnabled = enabled
+        config.subtitlesEnabled = enabled
+    }
+
+    fun updateSubtitleSize(size: SubtitleSizePref) {
+        subtitleSize = size
+        config.subtitleSize = size
+    }
+
+    fun toggleStereoTunePanel() {
+        val next = !showStereoTunePanel
+        showStereoTunePanel = next
+        if (next) {
+            showStageTunePanel = false
+            showMediaTechPanel = false
+            showCinemaPlaylist = false
+        }
+    }
+
+    fun toggleStageTunePanel() {
+        val next = !showStageTunePanel
+        showStageTunePanel = next
+        if (next) {
+            showStereoTunePanel = false
+            showMediaTechPanel = false
+            showCinemaPlaylist = false
+        }
+    }
+
+    fun toggleMediaTechPanel() {
+        val next = !showMediaTechPanel
+        showMediaTechPanel = next
+        if (next) {
+            showStereoTunePanel = false
+            showStageTunePanel = false
+            showCinemaPlaylist = false
+        }
+    }
+
+    fun toggleCinemaPlaylist() {
+        val next = !showCinemaPlaylist
+        showCinemaPlaylist = next
+        if (next) {
+            showStereoTunePanel = false
+            showStageTunePanel = false
+            showMediaTechPanel = false
+        }
+    }
+
+    fun collapseAllDrawers() {
+        showStereoTunePanel = false
+        showStageTunePanel = false
+        showMediaTechPanel = false
+        showCinemaPlaylist = false
+    }
+
+    fun hideViewerHud() {
+        collapseAllDrawers()
+        cinemaHudHidden = true
+    }
+
+    fun updateDecoderMode(mode: DecoderMode) {
+        if (decoderMode == mode) return
+        decoderMode = mode
+        config.decoderMode = mode
+    }
+
+    fun updateHdrMode(mode: HdrMode) {
+        hdrMode = mode
+        config.hdrMode = mode
+    }
+
+    fun updateSpatialAudioMode(mode: SpatialAudioModePref) {
+        spatialAudioMode = mode
+        config.spatialAudioMode = mode
+    }
+
+    fun updateFrameInterpMode(mode: FrameInterpMode) {
+        frameInterpMode = mode
+        config.frameInterpMode = mode
+        refreshStereoStatusLabel()
+    }
+
+    fun toggleDialogueBoost() {
+        dialogueBoost = !dialogueBoost
+        config.dialogueBoost = dialogueBoost
+    }
+
+    fun clearMediaTelemetry() {
+        activeAudioTracks = emptyList()
+        activeSubtitleTracks = emptyList()
+        activeVideoDecoderName = ""
+        activeAudioDecoderName = ""
+        activeHdrLabel = ""
+        activeSpatialAudioLabel = ""
+        activeSubtitleLabel = ""
+    }
+
+    fun set3DMode(mode: Display3DMode) {
+        display3DMode = mode
+        if (initialized) config.display3DMode = mode
+        refreshStereoStatusLabel()
+    }
+
+    fun updateStereoStyle(style: StereoStyle) {
+        stereoStyle = style
+        config.stereoStyle = style
+        refreshStereoStatusLabel()
+    }
+
+    fun updateStereoStrength(value: Float) {
+        stereoStrength = value.coerceIn(0f, 1f)
+        config.stereoStrength = stereoStrength
+    }
+
+    fun updateConvergence(value: Float) {
+        convergence = value.coerceIn(-0.5f, 0.5f)
+        config.convergence = convergence
+    }
+
+    fun resetStereoDefaults() {
+        updateStereoStrength(NasConfigStore.DEFAULT_STEREO_STRENGTH)
+        updateConvergence(NasConfigStore.DEFAULT_CONVERGENCE)
+        swapEyes = false
+        config.swapEyes = false
+    }
+
+    fun toggleSwapEyes() {
+        swapEyes = !swapEyes
+        config.swapEyes = swapEyes
+    }
+
+    fun updateRoomDimming(value: Float) {
+        roomDimming = value.coerceIn(0f, 1.0f)
+        config.roomDimming = roomDimming
+    }
+
+    fun triggerResetAngle() {
+        resetAngleNonce++
+    }
+
+    fun refreshStereoStatusLabel(fps: Int = 0, sourceFps: Int = 0) {
+        val fpsSuffix = when {
+            activeMedia?.kind == FileKind.VIDEO && fps > 0 && sourceFps > 0 && fps > sourceFps + 6 ->
+                " (${sourceFps}→${fps}fps)"
+            activeMedia?.kind == FileKind.VIDEO && fps > 0 ->
+                " (${fps}fps)"
+            else -> ""
+        }
+        stereoStatusText = when {
+            activeMedia?.kind == FileKind.VIDEO && videoInputFormat != VideoInputFormat.MONO_2D ->
+                "${videoInputFormat.label}$fpsSuffix"
+            display3DMode == Display3DMode.FLAT_2D -> "2D 原画$fpsSuffix"
+            else -> "3D ${stereoStyle.label}$fpsSuffix"
+        }
+    }
+
+    fun switchPresentation(target: ViewerPresentation) {
+        cinemaHudHidden = false
+        viewerPresentation = target
+    }
+
+    fun closeViewer() {
+        viewerPresentation = ViewerPresentation.NONE
+        collapseAllDrawers()
+        cinemaHudHidden = false
+        slideshowEnabled = false
+        clearMediaTelemetry()
+        resetZoom()
+        resumePositionMs = 0L
+    }
+
+    // -- Text Preview -----------------------------------------------------
+
+    fun openTextPreview(entry: NasEntry) {
+        textPreviewEntry = entry
+        textPreviewContent = ""
+        textPreviewTruncated = false
+        textPreviewError = null
+        textPreviewLoading = true
+        scope.launch {
+            val res = if (entry.isLocal) {
+                LocalFileRepository.readTextPreview(entry.path)
+            } else {
+                api.text(entry.path)
+            }
+            res.onSuccess { data ->
+                textPreviewContent = data.text
+                textPreviewTruncated = data.truncated
+                textPreviewLoading = false
+            }.onFailure { err ->
+                textPreviewLoading = false
+                if (err is NasAuthExpiredException && !entry.isLocal) {
+                    handleAuthExpired(err.message)
+                } else {
+                    textPreviewError = friendlyNetworkError(err)
+                }
+            }
+        }
+    }
+
+    fun closeTextPreview() {
+        textPreviewEntry = null
+        textPreviewContent = ""
+        textPreviewError = null
+    }
+
+    // -- Audio Mini-Player ------------------------------------------------
+
+    fun playAudio(entry: NasEntry) {
+        stopAudio()
+        audioEntry = entry
+        audioBuffering = true
+        audioError = null
+        audioPositionMs = 0L
+        audioDurationMs = 0L
+        scope.launch {
+            try {
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .build()
+                    )
+                    if (entry.isLocal) {
+                        val file = java.io.File(entry.path)
+                        if (!file.exists() || !file.canRead()) {
+                            throw IllegalStateException("无法读取本地音频文件")
+                        }
+                        setDataSource(file.path)
+                    } else {
+                        val sig = api.shareSig(entry.path).getOrNull()
+                        val url = api.rawUrl(entry.path, sig = sig)
+                        setDataSource(appContext, Uri.parse(url), api.authHeaders())
+                    }
+                    setOnPreparedListener { p ->
+                        audioBuffering = false
+                        audioDurationMs = p.duration.toLong().coerceAtLeast(0L)
+                        p.start()
+                        audioPlaying = true
+                    }
+                    setOnCompletionListener {
+                        audioPlaying = false
+                        audioPositionMs = audioDurationMs
+                    }
+                    setOnErrorListener { _, what, extra ->
+                        audioBuffering = false
+                        audioPlaying = false
+                        audioError = "音频播放失败 ($what/$extra)"
+                        true
+                    }
+                    prepareAsync()
+                }
+                audioPlayer = mp
+                audioTickJob = scope.launch {
+                    while (isActive) {
+                        val p = audioPlayer
+                        if (p != null && audioPlaying) {
+                            runCatching { audioPositionMs = p.currentPosition.toLong() }
+                        }
+                        delay(350)
+                    }
+                }
+            } catch (e: Exception) {
+                audioBuffering = false
+                audioError = "无法加载音频：${e.message}"
+            }
+        }
+    }
+
+    fun toggleAudioPlayPause() {
+        val p = audioPlayer ?: return
+        runCatching {
+            if (p.isPlaying) {
+                p.pause()
+                audioPlaying = false
+            } else {
+                p.start()
+                audioPlaying = true
+            }
+        }
+    }
+
+    fun seekAudio(positionMs: Long) {
+        val p = audioPlayer ?: return
+        runCatching {
+            p.seekTo(positionMs.toInt().coerceAtLeast(0))
+            audioPositionMs = positionMs
+        }
+    }
+
+    fun stopAudio() {
+        audioTickJob?.cancel()
+        audioTickJob = null
+        audioPlayer?.let { p ->
+            runCatching { p.stop() }
+            runCatching { p.release() }
+        }
+        audioPlayer = null
+        audioEntry = null
+        audioPlaying = false
+        audioBuffering = false
+        audioPositionMs = 0L
+        audioDurationMs = 0L
+        audioError = null
+    }
+
+    fun friendlyNetworkError(err: Throwable): String {
+        val msg = err.message.orEmpty()
+        return when {
+            err is java.net.SocketTimeoutException -> "连接超时，请确认电脑开机且与头显在同一局域网"
+            err is java.net.ConnectException -> "无法连接到 HomeNAS 服务，请检查 IP/端口 (8080) 与防火墙"
+            err is java.net.UnknownHostException -> "无法解析服务器地址"
+            err is javax.net.ssl.SSLException -> "HTTPS 证书校验失败，建议改用 HTTP 8080 或开启信任局域网证书"
+            msg.isNotBlank() -> msg
+            else -> err.javaClass.simpleName
+        }
+    }
+}
