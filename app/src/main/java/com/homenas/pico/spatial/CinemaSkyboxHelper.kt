@@ -17,6 +17,7 @@ import android.opengl.GLUtils
 import android.util.Log
 import android.view.Surface
 import com.homenas.pico.data.CinemaEnvironment
+import com.homenas.pico.data.VrProjectionMode
 import com.pico.spatial.core.ecs.BoundingBox
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.MaterialCullingMode
@@ -160,6 +161,31 @@ class CinemaDomeMeshes(radiusMeters: Float = CinemaSkyboxHelper.DEFAULT_DOME_RAD
         runCatching { fullDome.close() }
         runCatching { outerDomeWithCutout.close() }
         runCatching { front16kPatch.close() }
+    }
+}
+
+/**
+ * Stereoscopic-ready VR video/photo dome meshes (`r = 8.0 m`) rendered via `VideoMaterial`
+ * (`SIDE_BY_SIDE` or `MONO`). Supports seamless instant switching between `VR 180°` and `VR 360°`.
+ */
+class VrDomeMeshes(radiusMeters: Float = 8.0f) {
+    val dome360: MeshResource = CinemaSkyboxHelper.createEquirectangularDomeMesh(
+        radiusMeters = radiusMeters,
+        cutoutFrontPatch = false,
+    )
+    val dome180: MeshResource = CinemaSkyboxHelper.createVr180HemisphereMesh(
+        radiusMeters = radiusMeters,
+    )
+
+    fun meshFor(mode: VrProjectionMode): MeshResource? = when (mode) {
+        VrProjectionMode.VR_360 -> dome360
+        VrProjectionMode.VR_180 -> dome180
+        VrProjectionMode.FLAT -> null
+    }
+
+    fun close() {
+        runCatching { dome360.close() }
+        runCatching { dome180.close() }
     }
 }
 
@@ -328,6 +354,92 @@ object CinemaSkyboxHelper {
             radiusMeters = radiusMeters,
             meshName = "NasCinemaSkyFront16kMesh",
         )
+
+    /**
+     * Full `180° × 180°` equirectangular VR180 hemisphere centered straight ahead (`-Z`),
+     * spanning `theta ∈ [-90°, +90°]` horizontally and `phi ∈ [0°, 180°]` vertically.
+     */
+    fun createVr180HemisphereMesh(
+        radiusMeters: Float = 8.0f,
+        lonSegs: Int = 64,
+        latSegs: Int = 48,
+    ): MeshResource {
+        val gw = lonSegs + 1
+        val gh = latSegs + 1
+        val vertexCount = gw * gh
+        val indexCount = lonSegs * latSegs * 6
+
+        return RawMeshDescriptorBuilder().use { b ->
+            val desc = b
+                .streamLayout(RawMeshStreamLayout(bufferSlot = 0, baseOffset = 0, stride = STRIDE))
+                .streamAttribute(RawMeshStreamAttribute(MeshVertexAttribute.POSITION, MeshVertexAttributeType.FLOAT3, false, OFF_POS, 0))
+                .streamAttribute(RawMeshStreamAttribute(MeshVertexAttribute.NORMAL, MeshVertexAttributeType.FLOAT3, false, OFF_NRM, 0))
+                .streamAttribute(RawMeshStreamAttribute(MeshVertexAttribute.UV0, MeshVertexAttributeType.FLOAT2, false, OFF_UV, 0))
+                .vertexCount(vertexCount)
+                .indexCount(indexCount)
+                .indexType(MeshIndexSizeType.UNSIGNED_SHORT)
+                .isDynamic(false)
+                .boundingBox(BoundingBox(Vector3.ZERO, Vector3(radiusMeters, radiusMeters, radiusMeters)))
+                .addSubMesh(0, indexCount, 0, "vr180_dome")
+                .build()
+
+            desc.use { d ->
+                RawMesh.create(d).use { raw ->
+                    raw.populateIndicesBuffer { buf ->
+                        var pos = 0
+                        for (r in 0 until latSegs) {
+                            val rowStart = r * gw
+                            val nextRow = rowStart + gw
+                            for (c in 0 until lonSegs) {
+                                val tl = rowStart + c
+                                val tr = tl + 1
+                                val bl = nextRow + c
+                                val br = bl + 1
+                                buf.putShort(pos, tl.toShort()); pos += 2
+                                buf.putShort(pos, bl.toShort()); pos += 2
+                                buf.putShort(pos, tr.toShort()); pos += 2
+
+                                buf.putShort(pos, tr.toShort()); pos += 2
+                                buf.putShort(pos, bl.toShort()); pos += 2
+                                buf.putShort(pos, br.toShort()); pos += 2
+                            }
+                        }
+                        true
+                    }
+                    raw.populateVertexBuffer(bufferSlot = 0) { buf ->
+                        var off = 0
+                        for (r in 0 until gh) {
+                            val vTopDown = r.toDouble() / latSegs.toDouble()
+                            val phi = vTopDown * PI
+                            val sinPhi = sin(phi)
+                            val cosPhi = cos(phi)
+                            val vUv = (1.0 - vTopDown).toFloat().coerceIn(0.0005f, 0.9995f)
+                            for (c in 0 until gw) {
+                                val u = c.toDouble() / lonSegs.toDouble()
+                                // theta in [-pi/2, +pi/2]: u=0 left (-X), u=0.5 straight ahead (-Z), u=1 right (+X)
+                                val theta = (u - 0.5) * PI
+                                val nx = (sinPhi * sin(theta)).toFloat()
+                                val ny = cosPhi.toFloat()
+                                val nz = (-sinPhi * cos(theta)).toFloat()
+
+                                buf.putFloat(off + OFF_POS, nx * radiusMeters)
+                                buf.putFloat(off + OFF_POS + 4, ny * radiusMeters)
+                                buf.putFloat(off + OFF_POS + 8, nz * radiusMeters)
+                                buf.putFloat(off + OFF_NRM, -nx)
+                                buf.putFloat(off + OFF_NRM + 4, -ny)
+                                buf.putFloat(off + OFF_NRM + 8, -nz)
+                                buf.putFloat(off + OFF_UV, u.toFloat())
+                                buf.putFloat(off + OFF_UV + 4, vUv)
+                                off += STRIDE
+                            }
+                        }
+                        true
+                    }
+                    MeshResource.createWithRawMesh(raw, "NasVr180HemisphereMesh").apply { toGlobal() }
+                }
+            }
+        }
+    }
 
     /**
      * Builds a lightweight world-fixed spherical patch mesh (`247` vertices for `18×12` cells)

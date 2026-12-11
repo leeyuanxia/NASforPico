@@ -60,6 +60,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.homenas.pico.data.BrowseSource
+import com.homenas.pico.data.CloudMount
 import com.homenas.pico.data.Display3DMode
 import com.homenas.pico.data.FileKind
 import com.homenas.pico.data.LocalFileRepository
@@ -83,8 +84,10 @@ import com.homenas.pico.ui.SearchGlyph
 import com.homenas.pico.ui.kindColor
 import com.homenas.pico.ui.theme.NasColors
 import com.homenas.pico.ui.theme.NasPill
+import com.homenas.pico.ui.theme.NasPrimaryButton
 import com.homenas.pico.ui.theme.NasSeekBar
 import com.homenas.pico.ui.theme.NasSegmentedBar
+import com.homenas.pico.ui.theme.NasTechBadge
 import com.homenas.pico.ui.theme.NasTextPill
 import com.homenas.pico.ui.theme.nasTextFieldColors
 import com.pico.spatial.ui.design.Text
@@ -113,11 +116,15 @@ fun BrowserView(
             Box(Modifier.width(1.dp).fillMaxHeight().background(NasColors.line))
 
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                TopBar()
-                Box(Modifier.fillMaxWidth().height(1.dp).background(NasColors.line))
-                Toolbar()
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    FileContentArea(onLaunchVolume3D = onLaunchVolume3D)
+                if (NasAppStore.isWebMode) {
+                    WebBrowserView()
+                } else {
+                    TopBar()
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(NasColors.line))
+                    Toolbar()
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        FileContentArea(onLaunchVolume3D = onLaunchVolume3D)
+                    }
                 }
                 if (NasAppStore.audioEntry != null) {
                     AudioMiniPlayerBar()
@@ -163,11 +170,15 @@ private fun Sidebar() {
                 ) {
                     val statusColor = when {
                         NasAppStore.isLocalMode && !NasAppStore.localHasAllFilesAccess -> NasColors.warn
+                        NasAppStore.isCloudMode -> NasColors.hdrGold
+                        NasAppStore.isWebMode -> NasColors.stereoLight
                         else -> NasColors.ok
                     }
                     val statusText = when {
                         NasAppStore.isLocalMode && !NasAppStore.localHasAllFilesAccess -> "PICO 本机 · 待授权"
                         NasAppStore.isLocalMode -> "PICO 本机 · 只读"
+                        NasAppStore.isCloudMode -> "云端网盘 · ${NasAppStore.cloudMounts.size} 个挂载"
+                        NasAppStore.isWebMode -> "3D / VR 空间浏览器"
                         else -> NasAppStore.hostName + if (NasAppStore.readonly) " · 只读" else ""
                     }
                     Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
@@ -182,144 +193,338 @@ private fun Sidebar() {
             }
         }
 
-        // Source switcher: PC NAS <-> Local Headset Storage
-        NasSegmentedBar(
-            options = BrowseSource.entries,
-            selected = NasAppStore.browseSource,
-            labelOf = { it.label },
-            onSelect = { NasAppStore.switchBrowseSource(it) },
-            height = 44.dp,
-            itemMinWidth = 112.dp,
-            fontSize = 13.5.sp,
-            activeTint = if (NasAppStore.isLocalMode) NasColors.stereo else NasColors.accentLight,
+        // 2x2 Spatial Source Switcher: PC NAS / Local / Cloud Drives / 3D-VR Web Browser
+        Column(
             modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
-        )
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                NasTextPill(
+                    text = BrowseSource.NAS.label,
+                    selected = NasAppStore.browseSource == BrowseSource.NAS,
+                    accent = NasColors.accentLight,
+                    onClick = { NasAppStore.switchBrowseSource(BrowseSource.NAS) },
+                    height = 42.dp,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                NasTextPill(
+                    text = BrowseSource.LOCAL.label,
+                    selected = NasAppStore.browseSource == BrowseSource.LOCAL,
+                    accent = NasColors.stereo,
+                    onClick = { NasAppStore.switchBrowseSource(BrowseSource.LOCAL) },
+                    height = 42.dp,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                NasTextPill(
+                    text = BrowseSource.CLOUD.label,
+                    selected = NasAppStore.browseSource == BrowseSource.CLOUD,
+                    accent = NasColors.hdrGold,
+                    onClick = { NasAppStore.switchBrowseSource(BrowseSource.CLOUD) },
+                    height = 42.dp,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                NasTextPill(
+                    text = BrowseSource.WEB.label,
+                    selected = NasAppStore.browseSource == BrowseSource.WEB,
+                    accent = NasColors.ok,
+                    onClick = { NasAppStore.switchBrowseSource(BrowseSource.WEB) },
+                    height = 42.dp,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
 
         Column(
             modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (NasAppStore.quickLinks.isNotEmpty()) {
+            if (NasAppStore.isCloudMode) {
+                NasPrimaryButton(
+                    text = "+ 挂载网盘 / 粘贴直链",
+                    onClick = { NasAppStore.openAddCloudMountDialog() },
+                    height = 46.dp,
+                    fontSize = 13.5.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "快捷访问",
+                    text = "已挂载网盘 (${NasAppStore.cloudMounts.size})",
+                    color = NasColors.muted,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                if (NasAppStore.cloudMounts.isEmpty()) {
+                    Text(
+                        text = "支持 WebDAV、AList/OpenList 聚合网盘，及直链 / M3U 片单。",
+                        color = NasColors.muted.copy(alpha = 0.85f),
+                        fontSize = 12.5.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                } else {
+                    NasAppStore.cloudMounts.forEach { mount ->
+                        SidebarCloudMountCard(
+                            mount = mount,
+                            selected = NasAppStore.activeCloudMountId == mount.id,
+                            onSelect = { NasAppStore.openCloudMount(mount) },
+                            onEdit = { NasAppStore.openAddCloudMountDialog(mount) },
+                            onDelete = { NasAppStore.deleteCloudMount(mount.id) },
+                        )
+                    }
+                }
+            } else if (NasAppStore.isWebMode) {
+                val live3D = NasAppStore.webInline3DEntry != null
+                val resolving = NasAppStore.webResolving3D
+                val capShape = RoundedCornerShape(14.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(capShape)
+                        .background(if (live3D) NasColors.stereoSoft else Color(0x16FFFFFF), capShape)
+                        .border(1.25.dp, if (live3D) NasColors.stereoBorder else Color(0x28FFFFFF), capShape)
+                        .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
+                        .clickable(enabled = !resolving) { NasAppStore.requestToggleWebInline3D() }
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = when {
+                            resolving -> "正在提取视频流..."
+                            live3D -> "页内实时 2D→3D · 播放中"
+                            else -> "页内实时 2D→3D"
+                        },
+                        color = if (live3D) NasColors.stereoLight else Color.White,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = if (live3D) "正在原生 GPU 3D 播放，点击返回网页" else "点开网页视频后点此直接页内转 3D",
+                        color = NasColors.muted,
+                        fontSize = 11.5.sp,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "书签 (${NasAppStore.webBookmarks.size})",
+                        color = NasColors.muted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    NasTextPill(
+                        text = "+ 添加书签",
+                        selected = true,
+                        accent = NasColors.accentLight,
+                        onClick = { NasAppStore.openAddWebBookmarkDialog() },
+                        height = 34.dp,
+                        minWidth = 82.dp,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (NasAppStore.webBookmarks.isEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "暂无书签，点上方「+ 添加书签」或地址栏 ☆ 收藏当前网页。",
+                            color = NasColors.muted.copy(alpha = 0.85f),
+                            fontSize = 12.sp,
+                        )
+                        NasTextPill(
+                            text = "恢复默认（B站）",
+                            onClick = { NasAppStore.restoreDefaultWebBookmarks() },
+                            height = 36.dp,
+                            fontSize = 12.sp,
+                        )
+                    }
+                } else {
+                    NasAppStore.webBookmarks.forEach { bm ->
+                        val active = NasAppStore.normalizeBookmarkUrlKey(NasAppStore.webCurrentUrl)
+                            .startsWith(NasAppStore.normalizeBookmarkUrlKey(bm.url))
+                        val shape = RoundedCornerShape(12.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 46.dp)
+                                .clip(shape)
+                                .background(if (active) NasColors.accentSoft else Color(0x10FFFFFF), shape)
+                                .border(1.dp, if (active) NasColors.accentBorder else Color(0x18FFFFFF), shape)
+                                .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
+                                .clickable { NasAppStore.requestWebNavigate(bm.url) }
+                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = bm.title,
+                                    color = if (active) Color.White else NasColors.text,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (bm.tag.isNotBlank()) {
+                                    Text(
+                                        text = bm.tag,
+                                        color = if (active) NasColors.accentLight else NasColors.muted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            NasTextPill(
+                                text = "✎",
+                                onClick = { NasAppStore.openAddWebBookmarkDialog(bm) },
+                                height = 32.dp,
+                                minWidth = 32.dp,
+                                fontSize = 12.sp,
+                            )
+                            NasTextPill(
+                                text = "✕",
+                                accent = NasColors.danger,
+                                onClick = { NasAppStore.deleteWebBookmark(bm.id) },
+                                height = 32.dp,
+                                minWidth = 32.dp,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
+            } else {
+                if (NasAppStore.quickLinks.isNotEmpty()) {
+                    Text(
+                        text = "快捷访问",
+                        color = NasColors.muted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                    NasAppStore.quickLinks.forEach { link ->
+                        val selected = NasAppStore.currentPath.equals(link.path, ignoreCase = true) &&
+                            NasAppStore.activeSearchTerm.isBlank()
+                        val shape = RoundedCornerShape(14.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 52.dp)
+                                .clip(shape)
+                                .background(if (selected) NasColors.accentSoft else Color(0x10FFFFFF), shape)
+                                .border(
+                                    if (selected) 1.5.dp else 1.dp,
+                                    if (selected) NasColors.accentBorder else Color(0x18FFFFFF),
+                                    shape,
+                                )
+                                .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
+                                .clickable { NasAppStore.openFolder(link.path) }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            FileKindIcon(FileKind.FOLDER, size = 22.dp)
+                            Text(
+                                text = link.name,
+                                color = if (selected) Color.White else NasColors.text,
+                                fontSize = 15.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                Text(
+                    text = if (NasAppStore.isLocalMode) "本机存储" else "电脑磁盘",
                     color = NasColors.muted,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
-                NasAppStore.quickLinks.forEach { link ->
-                    val selected = NasAppStore.currentPath.equals(link.path, ignoreCase = true) &&
-                        NasAppStore.activeSearchTerm.isBlank()
+                NasAppStore.drives.forEach { drive ->
+                    val isCurrentDrive = NasAppStore.currentPath.startsWith(drive.path, ignoreCase = true)
+                    val exact = NasAppStore.currentPath.equals(drive.path, ignoreCase = true)
                     val shape = RoundedCornerShape(14.dp)
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .defaultMinSize(minHeight = 52.dp)
+                            .defaultMinSize(minHeight = 68.dp)
                             .clip(shape)
-                            .background(if (selected) NasColors.accentSoft else Color(0x10FFFFFF), shape)
+                            .background(
+                                when {
+                                    exact -> NasColors.accentSoft
+                                    isCurrentDrive -> Color(0x1AFFFFFF)
+                                    else -> Color(0x10FFFFFF)
+                                },
+                                shape,
+                            )
                             .border(
-                                if (selected) 1.5.dp else 1.dp,
-                                if (selected) NasColors.accentBorder else Color(0x18FFFFFF),
+                                if (exact) 1.5.dp else 1.dp,
+                                if (exact) NasColors.accentBorder else Color(0x1EFFFFFF),
                                 shape,
                             )
                             .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
-                            .clickable { NasAppStore.openFolder(link.path) }
+                            .clickable { NasAppStore.openFolder(drive.path) }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        FileKindIcon(FileKind.FOLDER, size = 22.dp)
-                        Text(
-                            text = link.name,
-                            color = if (selected) Color.White else NasColors.text,
-                            fontSize = 15.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-            }
-
-            Text(
-                text = if (NasAppStore.isLocalMode) "本机存储" else "电脑磁盘",
-                color = NasColors.muted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-            NasAppStore.drives.forEach { drive ->
-                val isCurrentDrive = NasAppStore.currentPath.startsWith(drive.path, ignoreCase = true)
-                val exact = NasAppStore.currentPath.equals(drive.path, ignoreCase = true)
-                val shape = RoundedCornerShape(14.dp)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 68.dp)
-                        .clip(shape)
-                        .background(
-                            when {
-                                exact -> NasColors.accentSoft
-                                isCurrentDrive -> Color(0x1AFFFFFF)
-                                else -> Color(0x10FFFFFF)
-                            },
-                            shape,
-                        )
-                        .border(
-                            if (exact) 1.5.dp else 1.dp,
-                            if (exact) NasColors.accentBorder else Color(0x1EFFFFFF),
-                            shape,
-                        )
-                        .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
-                        .clickable { NasAppStore.openFolder(drive.path) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    ) {
-                        DriveIcon(size = 19.dp, color = if (exact) NasColors.accentLight else NasColors.text)
-                        Text(
-                            text = drive.displayTitle,
-                            color = if (exact) Color.White else NasColors.text,
-                            fontSize = 15.sp,
-                            fontWeight = if (exact) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x28FFFFFF))
-                    ) {
-                        val barColor = when {
-                            drive.usedRatio > 0.90f -> NasColors.danger
-                            drive.usedRatio > 0.78f -> NasColors.warn
-                            else -> NasColors.accent
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            DriveIcon(size = 19.dp, color = if (exact) NasColors.accentLight else NasColors.text)
+                            Text(
+                                text = drive.displayTitle,
+                                color = if (exact) Color.White else NasColors.text,
+                                fontSize = 15.sp,
+                                fontWeight = if (exact) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                         Box(
                             modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(drive.usedRatio.coerceIn(0.02f, 1f))
+                                .fillMaxWidth()
+                                .height(6.dp)
                                 .clip(CircleShape)
-                                .background(barColor)
+                                .background(Color(0x28FFFFFF))
+                        ) {
+                            val barColor = when {
+                                drive.usedRatio > 0.90f -> NasColors.danger
+                                drive.usedRatio > 0.78f -> NasColors.warn
+                                else -> NasColors.accent
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(drive.usedRatio.coerceIn(0.02f, 1f))
+                                    .clip(CircleShape)
+                                    .background(barColor)
+                            )
+                        }
+                        Text(
+                            text = if (drive.total > 0L) {
+                                "可用 ${formatBytes(drive.free)} / 共 ${formatBytes(drive.total)}"
+                            } else {
+                                drive.path
+                            },
+                            color = NasColors.muted,
+                            fontSize = 12.sp,
                         )
                     }
-                    Text(
-                        text = if (drive.total > 0L) {
-                            "可用 ${formatBytes(drive.free)} / 共 ${formatBytes(drive.total)}"
-                        } else {
-                            drive.path
-                        },
-                        color = NasColors.muted,
-                        fontSize = 12.sp,
-                    )
                 }
             }
         }
@@ -364,9 +569,13 @@ private fun Sidebar() {
         )
         Spacer(Modifier.height(10.dp))
 
-        if (NasAppStore.isLocalMode && !NasAppStore.isAuthed) {
+        if (NasAppStore.browseSource != BrowseSource.NAS && !NasAppStore.isAuthed) {
             Text(
-                text = "当前处于离线本地浏览模式",
+                text = when (NasAppStore.browseSource) {
+                    BrowseSource.CLOUD -> "当前处于云端网盘独立模式"
+                    BrowseSource.WEB -> "当前处于 3D/VR 空间浏览器模式"
+                    else -> "当前处于离线本地浏览模式"
+                },
                 color = NasColors.muted,
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -397,6 +606,60 @@ private fun Sidebar() {
                 fontSize = 14.sp,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+    }
+}
+
+@Composable
+private fun SidebarCloudMountCard(
+    mount: CloudMount,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (selected) Color(0x28F5A962) else Color(0x10FFFFFF), shape)
+            .border(
+                if (selected) 1.5.dp else 1.dp,
+                if (selected) NasColors.hdrGold.copy(alpha = 0.72f) else Color(0x1EFFFFFF),
+                shape,
+            )
+            .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
+            .clickable(onClick = onSelect)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = mount.name,
+                color = if (selected) Color.White else NasColors.text,
+                fontSize = 14.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            NasTechBadge(mount.type.shortLabel, NasColors.hdrGold)
+        }
+        Text(
+            text = mount.url.removePrefix("https://").removePrefix("http://"),
+            color = NasColors.muted,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            NasTextPill("编辑", onClick = onEdit, height = 30.dp, minWidth = 50.dp, fontSize = 11.5.sp)
+            NasTextPill("移除", onClick = onDelete, height = 30.dp, minWidth = 50.dp, fontSize = 11.5.sp)
         }
     }
 }
@@ -583,6 +846,37 @@ private fun FileContentArea(onLaunchVolume3D: (NasEntry) -> Unit) {
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
+                NasAppStore.isCloudMode && NasAppStore.cloudMounts.isEmpty() -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.width(620.dp).padding(24.dp),
+                        ) {
+                            FileKindIcon(FileKind.FOLDER, size = 60.dp)
+                            Text(
+                                text = "挂载你的云端网盘与在线片源",
+                                color = Color.White,
+                                fontSize = 21.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "原生支持 WebDAV（群晖 / 飞牛 / 极空间 / 坚果云 / 阿里·夸克 WebDAV）、AList / OpenList 聚合网盘，以及直链视频·图片 URL / M3U 片单 / HTTP 目录索引。挂载后即可直接 3D / VR 180° / VR 360° 沉浸播放！",
+                                color = NasColors.textSoft,
+                                fontSize = 14.5.sp,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            NasPrimaryButton(
+                                text = "+ 立即挂载网盘 / 粘贴直链",
+                                stereoAccent = true,
+                                onClick = { NasAppStore.openAddCloudMountDialog() },
+                                height = 52.dp,
+                                minWidth = 240.dp,
+                                fontSize = 15.5.sp,
+                            )
+                        }
+                    }
+                }
                 NasAppStore.isLoadingList -> {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(

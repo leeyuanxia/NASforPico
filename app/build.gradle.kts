@@ -12,8 +12,8 @@ android {
         applicationId = "com.homenas.pico"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
-        versionName = "V1.0.0"
+        versionCode = 2
+        versionName = "V1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
@@ -53,11 +53,15 @@ dependencies {
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.appcompat)
     implementation(libs.media3.exoplayer)
+    implementation(libs.media3.exoplayer.hls)
+    implementation(libs.media3.exoplayer.dash)
     implementation(libs.media3.common)
     implementation(libs.media3.datasource)
     implementation(libs.media3.extractor)
     implementation(libs.jellyfin.media3.ffmpeg)
+    implementation(libs.okhttp)
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     debugImplementation(libs.androidx.ui.tooling.preview)

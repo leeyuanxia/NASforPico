@@ -45,6 +45,7 @@ import com.homenas.pico.data.SpatialAudioModePref
 import com.homenas.pico.data.StereoStyle
 import com.homenas.pico.data.SubtitleSizePref
 import com.homenas.pico.data.VideoInputFormat
+import com.homenas.pico.data.VrProjectionMode
 import com.homenas.pico.data.formatDurationMs
 import com.homenas.pico.spatial.CinemaSkyboxHelper
 import com.homenas.pico.spatial.SpatialPlaybackHandle
@@ -112,7 +113,7 @@ fun StereoControlBar(
         }
 
         // Optional collapsible pro inspector sheets (mutually exclusive, hidden by default)
-        if (stereoOn && NasAppStore.showStereoTunePanel) {
+        if (NasAppStore.showStereoTunePanel) {
             StereoInspectorDrawer(isVideo = isVideo, showResetAngle = showResetAngle)
         } else if (isVideo && NasAppStore.showMediaTechPanel) {
             MediaInspectorDrawer(playback = playback)
@@ -308,13 +309,44 @@ private fun PrimaryActionDeck(
             },
             onSelect = { m ->
                 NasAppStore.set3DMode(m)
-                if (m == Display3DMode.FLAT_2D) NasAppStore.showStereoTunePanel = false
             },
             height = 48.dp,
             itemMinWidth = 58.dp,
             fontSize = 14.sp,
             activeTint = if (effectiveMode == Display3DMode.FLAT_2D) Color.White else NasColors.stereo,
         )
+
+        // Direct 1-tap 左右 3D (SBS) / 上下 3D (TB) pills when playing fullscreen cinema video!
+        if (isVideo && showStageExtras) {
+            val isSbs = NasAppStore.videoInputFormat == VideoInputFormat.NATIVE_SBS
+            val isTb = NasAppStore.videoInputFormat == VideoInputFormat.NATIVE_TB
+            NasTextPill(
+                text = "左右3D",
+                selected = isSbs,
+                accent = NasColors.accentLight,
+                onClick = {
+                    val next = if (isSbs) VideoInputFormat.MONO_2D else VideoInputFormat.NATIVE_SBS
+                    NasAppStore.updateVideoInputFormat(next)
+                    NasAppStore.showToast(if (next == VideoInputFormat.NATIVE_SBS) "已切换原生左右 3D (SBS)" else "已切回实时 2D→3D")
+                },
+                height = 46.dp,
+                minWidth = 68.dp,
+                fontSize = 13.sp,
+            )
+            NasTextPill(
+                text = "上下3D",
+                selected = isTb,
+                accent = NasColors.accentLight,
+                onClick = {
+                    val next = if (isTb) VideoInputFormat.MONO_2D else VideoInputFormat.NATIVE_TB
+                    NasAppStore.updateVideoInputFormat(next)
+                    NasAppStore.showToast(if (next == VideoInputFormat.NATIVE_TB) "已切换原生上下 3D (TB)" else "已切回实时 2D→3D")
+                },
+                height = 46.dp,
+                minWidth = 68.dp,
+                fontSize = 13.sp,
+            )
+        }
 
         Spacer(Modifier.width(4.dp))
 
@@ -390,20 +422,32 @@ private fun PrimaryActionDeck(
             }
         }
 
-        if (stereoOn) {
+        run {
+            val vrMode = NasAppStore.vrProjectionMode
+            val fmt = NasAppStore.videoInputFormat
+            val stereoBtnLabel = when {
+                vrMode.isVr && fmt != VideoInputFormat.MONO_2D -> "${vrMode.shortLabel}·${fmt.shortLabel}"
+                vrMode.isVr -> vrMode.label
+                fmt != VideoInputFormat.MONO_2D -> fmt.shortLabel
+                else -> "3D / VR"
+            }
+            val vrHighlighted = vrMode.isVr || fmt != VideoInputFormat.MONO_2D
             NasPill(
                 onClick = { NasAppStore.toggleStereoTunePanel() },
-                selected = NasAppStore.showStereoTunePanel,
-                accent = NasColors.stereo,
+                selected = NasAppStore.showStereoTunePanel || vrHighlighted,
+                accent = if (vrMode.isVr) NasColors.hdrGold else NasColors.stereo,
                 height = 46.dp,
                 padding = PaddingValues(horizontal = 15.dp),
             ) {
-                SlidersIcon(size = 16.dp, color = if (NasAppStore.showStereoTunePanel) Color.White else NasColors.stereoLight)
+                SlidersIcon(
+                    size = 16.dp,
+                    color = if (NasAppStore.showStereoTunePanel || vrHighlighted) Color.White else NasColors.stereoLight,
+                )
                 Text(
-                    text = "3D 参数",
-                    color = if (NasAppStore.showStereoTunePanel) Color.White else NasColors.textSoft,
+                    text = stereoBtnLabel,
+                    color = if (NasAppStore.showStereoTunePanel || vrHighlighted) Color.White else NasColors.textSoft,
                     fontSize = 13.5.sp,
-                    fontWeight = if (NasAppStore.showStereoTunePanel) FontWeight.SemiBold else FontWeight.Medium,
+                    fontWeight = if (NasAppStore.showStereoTunePanel || vrHighlighted) FontWeight.SemiBold else FontWeight.Medium,
                 )
             }
         }
@@ -553,29 +597,84 @@ private fun InspectorRailRow(
 
 @Composable
 private fun StereoInspectorDrawer(isVideo: Boolean, showResetAngle: Boolean) {
-    val isNative3DVideo = isVideo && NasAppStore.videoInputFormat != VideoInputFormat.MONO_2D
+    val isNative3D = NasAppStore.videoInputFormat != VideoInputFormat.MONO_2D
+    val vrMode = NasAppStore.vrProjectionMode
+    val stereoOn = NasAppStore.display3DMode != Display3DMode.FLAT_2D
     InspectorContainer(
-        title = "3D 空间立体",
-        subtitle = "GPU 实时双眼视差 · 切换不中断播放",
+        title = "3D 立体与 VR 全景模式",
+        subtitle = "支持巨幕 / VR 180° / VR 360° 与 左右3D / 上下3D 无缝切换",
         onClose = { NasAppStore.showStereoTunePanel = false },
     ) {
-        if (isVideo) {
-            InspectorRailRow("片源格式") {
-                NasSegmentedBar(
-                    options = VideoInputFormat.entries,
-                    selected = NasAppStore.videoInputFormat,
-                    labelOf = { it.label },
-                    onSelect = { fmt -> NasAppStore.updateVideoInputFormat(fmt) },
+        InspectorRailRow("放映模式") {
+            NasSegmentedBar(
+                options = VrProjectionMode.entries,
+                selected = vrMode,
+                labelOf = { it.label },
+                onSelect = { proj -> NasAppStore.updateVrProjectionMode(proj) },
+                height = 42.dp,
+                itemMinWidth = 96.dp,
+                fontSize = 13.sp,
+                activeTint = NasColors.hdrGold,
+            )
+            if (vrMode.isVr) {
+                NasTextPill(
+                    text = "回正 VR 朝向",
+                    onClick = { NasAppStore.resetVrOrientation() },
                     height = 42.dp,
-                    itemMinWidth = 86.dp,
                     fontSize = 13.sp,
-                    activeTint = NasColors.accent,
                 )
             }
         }
 
-        InspectorRailRow("视差风格") {
-            if (!isNative3DVideo) {
+        InspectorRailRow("片源格式") {
+            NasSegmentedBar(
+                options = VideoInputFormat.entries,
+                selected = NasAppStore.videoInputFormat,
+                labelOf = { it.label },
+                onSelect = { fmt -> NasAppStore.updateVideoInputFormat(fmt) },
+                height = 42.dp,
+                itemMinWidth = 94.dp,
+                fontSize = 13.sp,
+                activeTint = NasColors.accent,
+            )
+            NasTextPill(
+                text = if (NasAppStore.swapEyes) "左右眼已反转" else "L / R 正常",
+                selected = NasAppStore.swapEyes,
+                accent = NasColors.warn,
+                onClick = { NasAppStore.toggleSwapEyes() },
+                height = 42.dp,
+                fontSize = 13.sp,
+            )
+        }
+
+        if (vrMode.isVr) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(28.dp),
+            ) {
+                NasLabeledSlider(
+                    label = "水平朝向",
+                    valueText = "${NasAppStore.vrYawOffsetDeg.roundToInt()}°",
+                    value = NasAppStore.vrYawOffsetDeg,
+                    valueRange = -180f..180f,
+                    onValueChange = { NasAppStore.updateVrYawOffset(it) },
+                    accent = NasColors.hdrGold,
+                    modifier = Modifier.weight(1f),
+                )
+                NasLabeledSlider(
+                    label = "VR 仰角/躺看",
+                    valueText = "${NasAppStore.vrPitchOffsetDeg.roundToInt()}°",
+                    value = NasAppStore.vrPitchOffsetDeg,
+                    valueRange = -45f..75f,
+                    onValueChange = { NasAppStore.updateVrPitchOffset(it) },
+                    accent = NasColors.stereoLight,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        if (!isNative3D && stereoOn) {
+            InspectorRailRow("2D→3D") {
                 NasSegmentedBar(
                     options = StereoStyle.entries,
                     selected = NasAppStore.stereoStyle,
@@ -586,37 +685,25 @@ private fun StereoInspectorDrawer(isVideo: Boolean, showResetAngle: Boolean) {
                     fontSize = 13.sp,
                     activeTint = NasColors.stereo,
                 )
-            }
-            NasTextPill(
-                text = if (NasAppStore.swapEyes) "左右眼已反转" else "L / R 正常",
-                selected = NasAppStore.swapEyes,
-                accent = NasColors.warn,
-                onClick = { NasAppStore.toggleSwapEyes() },
-                height = 42.dp,
-                fontSize = 13.sp,
-            )
-            if (!isNative3DVideo) {
                 NasTextPill(
                     text = "重置 85%",
                     onClick = { NasAppStore.resetStereoDefaults() },
                     height = 42.dp,
                     fontSize = 13.sp,
                 )
+                if (showResetAngle) {
+                    NasTextPill(
+                        text = "回正视角",
+                        onClick = {
+                            NasAppStore.triggerResetAngle()
+                            if (!isVideo && NasAppStore.imageZoom > 1.01f) NasAppStore.resetZoom()
+                        },
+                        height = 42.dp,
+                        fontSize = 13.sp,
+                    )
+                }
             }
-            if (showResetAngle) {
-                NasTextPill(
-                    text = "回正视角",
-                    onClick = {
-                        NasAppStore.triggerResetAngle()
-                        if (!isVideo && NasAppStore.imageZoom > 1.01f) NasAppStore.resetZoom()
-                    },
-                    height = 42.dp,
-                    fontSize = 13.sp,
-                )
-            }
-        }
 
-        if (!isNative3DVideo) {
             val strengthPct = (NasAppStore.stereoStrength * 100f).roundToInt().coerceIn(0, 100)
             val convNorm = (NasAppStore.convergence + 0.5f).coerceIn(0f, 1f)
             val convPct = (convNorm * 100f).roundToInt().coerceIn(0, 100)

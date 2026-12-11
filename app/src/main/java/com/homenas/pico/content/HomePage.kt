@@ -50,7 +50,7 @@ fun HomePage() {
 
     val openStageForCurrent: () -> Unit = {
         scope.launch {
-            if (NasAppStore.display3DMode == Display3DMode.FLAT_2D) {
+            if (NasAppStore.display3DMode == Display3DMode.FLAT_2D && !NasAppStore.vrProjectionMode.isVr) {
                 NasAppStore.set3DMode(Display3DMode.STEREO_CURVED)
             }
             NasAppStore.cinemaHudHidden = false
@@ -63,6 +63,12 @@ fun HomePage() {
                 NasAppStore.switchPresentation(ViewerPresentation.INLINE)
                 NasAppStore.showToast("当前环境暂无法打开沉浸影院 ($res)")
             }
+        }
+    }
+
+    LaunchedEffect(NasAppStore.pendingOpenStageNonce) {
+        if (NasAppStore.pendingOpenStageNonce > 0 && NasAppStore.activeMedia != null) {
+            openStageForCurrent()
         }
     }
 
@@ -100,6 +106,20 @@ fun HomePage() {
 
         if (NasAppStore.showPcDeployGuide) {
             PcServerDeployModal(onDismiss = { NasAppStore.showPcDeployGuide = false })
+        }
+
+        if (NasAppStore.showCloudMountModal) {
+            CloudMountModal(
+                editing = NasAppStore.editingCloudMount,
+                onDismiss = { NasAppStore.closeCloudMountDialog() },
+            )
+        }
+
+        if (NasAppStore.showWebBookmarkModal) {
+            WebBookmarkModal(
+                editing = NasAppStore.editingWebBookmark,
+                onDismiss = { NasAppStore.closeWebBookmarkDialog() },
+            )
         }
 
         // Subtle floating toast notification

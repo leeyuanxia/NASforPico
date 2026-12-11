@@ -130,9 +130,9 @@ fun LoginView() {
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "直连电脑局域网文件 · 原生实时双眼视差 2D→3D",
+                text = "直连电脑局域网 · 网盘挂载 · VR 180°/360° & 3D 浏览器",
                 color = NasColors.muted,
-                fontSize = 15.sp,
+                fontSize = 14.5.sp,
             )
 
             Spacer(Modifier.height(24.dp))
@@ -273,13 +273,34 @@ fun LoginView() {
             )
 
             Spacer(Modifier.height(12.dp))
-            NasTextPill(
-                text = "离线浏览头显本地文件",
-                onClick = { NasAppStore.openLocalModeFromLogin() },
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                height = 50.dp,
-                fontSize = 15.sp,
-            )
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                NasTextPill(
+                    text = "本机文件",
+                    onClick = { NasAppStore.openLocalModeFromLogin() },
+                    modifier = Modifier.weight(1f),
+                    height = 48.dp,
+                    fontSize = 14.5.sp,
+                )
+                NasTextPill(
+                    text = "网盘挂载",
+                    accent = NasColors.accentLight,
+                    onClick = { NasAppStore.openCloudModeFromLogin() },
+                    modifier = Modifier.weight(1f),
+                    height = 48.dp,
+                    fontSize = 14.5.sp,
+                )
+                NasTextPill(
+                    text = "3D/VR 浏览器",
+                    accent = NasColors.stereo,
+                    onClick = { NasAppStore.openWebBrowserFromLogin() },
+                    modifier = Modifier.weight(1f),
+                    height = 48.dp,
+                    fontSize = 14.5.sp,
+                )
+            }
 
             NasAppStore.loginError?.let { err ->
                 Spacer(Modifier.height(14.dp))

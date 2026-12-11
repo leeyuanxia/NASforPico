@@ -139,6 +139,9 @@ fun InlineMediaViewer(
                         convergence = NasAppStore.convergence,
                         swapEyes = NasAppStore.swapEyes,
                         videoInputFormat = NasAppStore.videoInputFormat,
+                        vrProjectionMode = NasAppStore.vrProjectionMode,
+                        vrYawOffsetDeg = NasAppStore.vrYawOffsetDeg,
+                        vrPitchOffsetDeg = NasAppStore.vrPitchOffsetDeg,
                         resetAngleNonce = NasAppStore.resetAngleNonce,
                         decoderMode = NasAppStore.decoderMode,
                         hdrMode = NasAppStore.hdrMode,
@@ -331,11 +334,11 @@ private fun InlineHeaderBar(
         )
 
         NasPrimaryButton(
-            text = "沉浸影院",
+            text = if (NasAppStore.vrProjectionMode.isVr) "进入 VR 球幕" else "沉浸影院",
             onClick = onOpenCinemaStage,
             stereoAccent = true,
             height = 46.dp,
-            minWidth = 106.dp,
+            minWidth = 114.dp,
             fontSize = 14.sp,
         )
     }

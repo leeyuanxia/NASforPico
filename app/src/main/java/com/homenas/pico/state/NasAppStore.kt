@@ -14,8 +14,11 @@ import com.homenas.pico.data.AudioTrackOption
 import com.homenas.pico.data.BrowseSource
 import com.homenas.pico.data.CinemaEnvironment
 import com.homenas.pico.data.CinemaPreset
+import com.homenas.pico.data.CloudDriveRepository
+import com.homenas.pico.data.CloudMount
 import com.homenas.pico.data.DecoderMode
 import com.homenas.pico.data.Display3DMode
+import com.homenas.pico.data.EntryOrigin
 import com.homenas.pico.data.FileKind
 import com.homenas.pico.data.FrameInterpMode
 import com.homenas.pico.data.HdrMode
@@ -30,6 +33,7 @@ import com.homenas.pico.data.NasEntry
 import com.homenas.pico.data.NasQuickLink
 import com.homenas.pico.data.PLAYBACK_SPEEDS
 import com.homenas.pico.data.PlayLoopMode
+import com.homenas.pico.data.SniffedWebMedia
 import com.homenas.pico.data.SortField
 import com.homenas.pico.data.SpatialAudioModePref
 import com.homenas.pico.data.StereoStyle
@@ -40,6 +44,10 @@ import com.homenas.pico.data.VideoBookmark
 import com.homenas.pico.data.VideoInputFormat
 import com.homenas.pico.data.ViewMode
 import com.homenas.pico.data.ViewerPresentation
+import com.homenas.pico.data.VrProjectionMode
+import com.homenas.pico.data.WebBookmark
+import com.homenas.pico.data.WebMediaSniffer
+import com.homenas.pico.data.detectVrAndStereoHints
 import com.homenas.pico.data.formatDurationMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,12 +83,39 @@ object NasAppStore {
     var hostName by mutableStateOf("HomeNAS")
     var readonly by mutableStateOf(false)
 
-    // -- File Browser -----------------------------------------------------
+    // -- File Browser & Cloud / Web Modes ---------------------------------
     var browseSource by mutableStateOf(BrowseSource.NAS)
     var localHasAllFilesAccess by mutableStateOf(false)
     var localHasMediaPermission by mutableStateOf(false)
     val isLocalMode: Boolean get() = browseSource == BrowseSource.LOCAL
-    val canShowBrowser: Boolean get() = isAuthed || browseSource == BrowseSource.LOCAL
+    val isCloudMode: Boolean get() = browseSource == BrowseSource.CLOUD
+    val isWebMode: Boolean get() = browseSource == BrowseSource.WEB
+    val canShowBrowser: Boolean get() = isAuthed || browseSource != BrowseSource.NAS
+
+    // Cloud drive mounts (WebDAV / AList / Direct Links)
+    var cloudMounts by mutableStateOf<List<CloudMount>>(emptyList())
+    var activeCloudMountId by mutableStateOf<String?>(null)
+    var showCloudMountModal by mutableStateOf(false)
+    var editingCloudMount by mutableStateOf<CloudMount?>(null)
+
+    // Built-in 3D/VR Spatial Web Browser state
+    var webCurrentUrl by mutableStateOf(NasConfigStore.DEFAULT_WEB_HOME_URL)
+    var webPageTitle by mutableStateOf("哔哩哔哩 (电脑版)")
+    var webBookmarks by mutableStateOf(NasConfigStore.DEFAULT_WEB_BOOKMARKS)
+    var webDesktopMode by mutableStateOf(true)
+    var webClickImageFor3D by mutableStateOf(false)
+    /** Active in-page native 3D/VR video stream rendered directly inside WebBrowserView (ZERO VirtualDisplay!). */
+    var webInline3DEntry by mutableStateOf<NasEntry?>(null)
+    /** True while resolving the playing webpage video's DASH/HLS/MP4 stream URLs. */
+    var webResolving3D by mutableStateOf(false)
+    /** Signal from sidebar button to trigger in-page 2D->3D resolution inside WebBrowserView. */
+    var webInline3DRequestNonce by mutableIntStateOf(0)
+    var sniffedWebMedia by mutableStateOf<List<SniffedWebMedia>>(emptyList())
+    var showWebMediaDrawer by mutableStateOf(false)
+    var showWebBookmarkModal by mutableStateOf(false)
+    var editingWebBookmark by mutableStateOf<WebBookmark?>(null)
+    var webNavigateRequestUrl by mutableStateOf<String?>(null)
+    var webNavigateRequestNonce by mutableIntStateOf(0)
 
     var drives by mutableStateOf<List<NasDrive>>(emptyList())
     var quickLinks by mutableStateOf<List<NasQuickLink>>(emptyList())
@@ -138,6 +173,10 @@ object NasAppStore {
     var convergence by mutableFloatStateOf(NasConfigStore.DEFAULT_CONVERGENCE)
     var swapEyes by mutableStateOf(false)
     var videoInputFormat by mutableStateOf(VideoInputFormat.MONO_2D)
+    var vrProjectionMode by mutableStateOf(VrProjectionMode.FLAT)
+    var vrYawOffsetDeg by mutableFloatStateOf(0f)
+    var vrPitchOffsetDeg by mutableFloatStateOf(0f)
+    var pendingOpenStageNonce by mutableIntStateOf(0)
 
     // Hidden by default to prevent accidental eye-gaze / pinch touches during viewing
     var showStereoTunePanel by mutableStateOf(false)
@@ -237,6 +276,10 @@ object NasAppStore {
         dialogueBoost = config.dialogueBoost
         subtitlesEnabled = config.subtitlesEnabled
         subtitleSize = config.subtitleSize
+        cloudMounts = config.getCloudMounts()
+        webBookmarks = config.getWebBookmarks()
+        webDesktopMode = config.webDesktopMode
+        webCurrentUrl = config.lastWebUrl
 
         api.baseUrl = serverUrl
         api.sessionToken = config.sessionToken
@@ -384,14 +427,20 @@ object NasAppStore {
 
     fun switchBrowseSource(source: BrowseSource) {
         if (source == browseSource) {
-            if (source == BrowseSource.LOCAL && drives.isEmpty()) {
-                loadLocalRootsAndInitialFolder()
+            when (source) {
+                BrowseSource.LOCAL -> if (drives.isEmpty()) loadLocalRootsAndInitialFolder()
+                BrowseSource.CLOUD -> if (activeCloudMountId == null && cloudMounts.isNotEmpty()) openCloudMount(cloudMounts.first())
+                else -> Unit
             }
             return
         }
         searchJob?.cancel()
         listJob?.cancel()
         textPreviewEntry = null
+        if (browseSource == BrowseSource.WEB && source != BrowseSource.WEB) {
+            webInline3DEntry = null
+            webResolving3D = false
+        }
         activeSearchTerm = ""
         searchQuery = ""
         searchTruncated = false
@@ -399,10 +448,10 @@ object NasAppStore {
         listError = null
 
         if (initialized && currentPath.isNotBlank()) {
-            if (browseSource == BrowseSource.NAS) {
-                config.lastPath = currentPath
-            } else {
-                config.lastLocalPath = currentPath
+            when (browseSource) {
+                BrowseSource.NAS -> config.lastPath = currentPath
+                BrowseSource.LOCAL -> config.lastLocalPath = currentPath
+                else -> Unit
             }
         }
 
@@ -416,15 +465,29 @@ object NasAppStore {
         totalSizeText = ""
         isLoadingList = false
 
-        if (source == BrowseSource.LOCAL) {
-            loadLocalRootsAndInitialFolder()
-        } else if (isAuthed) {
-            loadRootsAndInitialFolder()
+        when (source) {
+            BrowseSource.LOCAL -> loadLocalRootsAndInitialFolder()
+            BrowseSource.NAS -> if (isAuthed) loadRootsAndInitialFolder()
+            BrowseSource.CLOUD -> {
+                val targetMount = activeCloudMountId?.let { findCloudMount(it) } ?: cloudMounts.firstOrNull()
+                if (targetMount != null) {
+                    openCloudMount(targetMount)
+                }
+            }
+            BrowseSource.WEB -> Unit
         }
     }
 
     fun openLocalModeFromLogin() {
         switchBrowseSource(BrowseSource.LOCAL)
+    }
+
+    fun openCloudModeFromLogin() {
+        switchBrowseSource(BrowseSource.CLOUD)
+    }
+
+    fun openWebBrowserFromLogin() {
+        switchBrowseSource(BrowseSource.WEB)
     }
 
     fun returnToLoginFromLocal() {
@@ -441,6 +504,393 @@ object NasAppStore {
         isLoadingList = false
         if (isAuthed) {
             loadRootsAndInitialFolder()
+        }
+    }
+
+    // -- Cloud Drive Mount Management -------------------------------------
+
+    fun findCloudMount(id: String): CloudMount? = cloudMounts.firstOrNull { it.id == id }
+
+    fun openAddCloudMountDialog(editTarget: CloudMount? = null) {
+        editingCloudMount = editTarget
+        showCloudMountModal = true
+    }
+
+    fun closeCloudMountDialog() {
+        showCloudMountModal = false
+        editingCloudMount = null
+    }
+
+    fun saveCloudMount(mount: CloudMount, openAfterSave: Boolean = true) {
+        val list = cloudMounts.toMutableList()
+        val idx = list.indexOfFirst { it.id == mount.id }
+        if (idx >= 0) {
+            list[idx] = mount
+        } else {
+            list.add(0, mount)
+        }
+        CloudDriveRepository.clearTokenCache(mount.id)
+        cloudMounts = list
+        if (initialized) config.saveCloudMounts(list)
+        closeCloudMountDialog()
+        showToast("已保存网盘「${mount.name}」")
+        if (openAfterSave) {
+            if (browseSource != BrowseSource.CLOUD) browseSource = BrowseSource.CLOUD
+            openCloudMount(mount)
+        }
+    }
+
+    fun deleteCloudMount(mountId: String) {
+        CloudDriveRepository.clearTokenCache(mountId)
+        val next = cloudMounts.filterNot { it.id == mountId }
+        cloudMounts = next
+        if (initialized) config.saveCloudMounts(next)
+        if (activeCloudMountId == mountId) {
+            activeCloudMountId = null
+            rawEntries = emptyList()
+            crumbs = emptyList()
+            currentPath = ""
+            parentPath = ""
+            totalSizeText = ""
+            listError = null
+            next.firstOrNull()?.let { openCloudMount(it) }
+        }
+        showToast("已移除网盘挂载")
+    }
+
+    fun openCloudMount(mount: CloudMount) {
+        if (browseSource != BrowseSource.CLOUD) {
+            browseSource = BrowseSource.CLOUD
+        }
+        activeCloudMountId = mount.id
+        hostName = mount.name
+        readonly = true
+        openFolder(CloudDriveRepository.buildCloudPath(mount.id, "/"))
+    }
+
+    fun playDirectLinkImmediately(
+        url: String,
+        title: String = "",
+        headers: Map<String, String> = emptyMap(),
+        projection: VrProjectionMode = VrProjectionMode.FLAT,
+        format: VideoInputFormat = VideoInputFormat.MONO_2D,
+        openStage: Boolean = projection.isVr,
+    ) {
+        val entry = CloudDriveRepository.buildQuickSingleMediaEntry(
+            url = url,
+            title = title,
+            extraHeaders = headers,
+            forcedProjection = projection.takeIf { it != VrProjectionMode.FLAT },
+            forcedFormat = format.takeIf { it != VideoInputFormat.MONO_2D },
+        )
+        openAdHocMediaEntries(
+            entries = listOf(entry),
+            startIndex = 0,
+            forcedProjection = projection,
+            forcedFormat = format,
+            requestStage = openStage,
+        )
+    }
+
+    // -- Built-in Spatial Web Browser State -------------------------------
+
+    fun requestWebNavigate(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return
+        webCurrentUrl = url
+        webNavigateRequestUrl = url
+        webNavigateRequestNonce++
+        if (initialized) config.lastWebUrl = url
+    }
+
+    fun updateWebLocation(url: String, title: String?) {
+        if (url.isNotBlank()) {
+            webCurrentUrl = url
+            if (initialized && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
+                config.lastWebUrl = url
+            }
+        }
+        if (!title.isNullOrBlank()) {
+            webPageTitle = title
+        }
+    }
+
+    fun toggleWebDesktopMode() {
+        webDesktopMode = !webDesktopMode
+        if (initialized) config.webDesktopMode = webDesktopMode
+        showToast(if (webDesktopMode) "已切换电脑版网页模式" else "已切换移动版网页模式")
+    }
+
+    fun requestToggleWebInline3D() {
+        if (webInline3DEntry != null) {
+            exitWebInline3D()
+        } else if (!webResolving3D) {
+            webInline3DRequestNonce++
+        }
+    }
+
+    fun enterWebInline3D(entry: NasEntry, startPosMs: Long) {
+        stopAudio()
+        webInline3DEntry = entry
+        resumePositionMs = startPosMs.coerceAtLeast(0L)
+        videoWantPlaying = true
+        vrProjectionMode = entry.vrHintProjection ?: VrProjectionMode.FLAT
+        videoInputFormat = entry.vrHintFormat ?: VideoInputFormat.MONO_2D
+        if (display3DMode == Display3DMode.FLAT_2D) {
+            set3DMode(Display3DMode.STEREO_FLAT)
+        }
+        resetVrOrientation()
+        refreshStereoStatusLabel()
+    }
+
+    fun exitWebInline3D() {
+        webInline3DEntry = null
+        vrProjectionMode = VrProjectionMode.FLAT
+        refreshStereoStatusLabel()
+    }
+
+    fun promoteWebEntryToStage(
+        entry: NasEntry,
+        currentPosMs: Long,
+        projection: VrProjectionMode = vrProjectionMode,
+        format: VideoInputFormat = videoInputFormat,
+    ) {
+        webInline3DEntry = null
+        openAdHocMediaEntries(
+            entries = listOf(entry),
+            startIndex = 0,
+            forcedProjection = projection,
+            forcedFormat = format,
+            requestStage = true,
+            initialPositionMs = currentPosMs.coerceAtLeast(0L),
+        )
+    }
+
+    fun toggleWebClickImageFor3D() {
+        webClickImageFor3D = !webClickImageFor3D
+        showToast(if (webClickImageFor3D) "已开启「点图看 3D」：点击网页大图直接进入 3D 影院" else "已恢复普通网页点击")
+    }
+
+    fun normalizeBookmarkUrlKey(rawUrl: String): String =
+        rawUrl.trim().trimEnd('/').lowercase()
+
+    fun isUrlBookmarked(rawUrl: String): Boolean {
+        val key = normalizeBookmarkUrlKey(rawUrl)
+        if (key.isBlank()) return false
+        return webBookmarks.any { normalizeBookmarkUrlKey(it.url) == key }
+    }
+
+    fun openAddWebBookmarkDialog(editTarget: WebBookmark? = null) {
+        editingWebBookmark = editTarget
+        showWebBookmarkModal = true
+    }
+
+    fun closeWebBookmarkDialog() {
+        showWebBookmarkModal = false
+        editingWebBookmark = null
+    }
+
+    fun saveWebBookmark(
+        rawTitle: String,
+        rawUrl: String,
+        rawTag: String = "",
+        editId: String? = null,
+    ): Boolean {
+        val normalizedUrl = WebMediaSniffer.normalizeAddressInput(rawUrl)
+        if (!normalizedUrl.startsWith("http://", true) && !normalizedUrl.startsWith("https://", true)) {
+            showToast("请输入有效的网址")
+            return false
+        }
+        val cleanTitle = rawTitle.trim().ifBlank {
+            normalizedUrl.removePrefix("https://").removePrefix("http://").substringBefore('/').take(24)
+        }.take(28)
+        val cleanTag = rawTag.trim().take(8)
+        val list = webBookmarks.toMutableList()
+        val existingIdx = if (!editId.isNullOrBlank()) {
+            list.indexOfFirst { it.id == editId }
+        } else {
+            list.indexOfFirst { normalizeBookmarkUrlKey(it.url) == normalizeBookmarkUrlKey(normalizedUrl) }
+        }
+        if (existingIdx >= 0) {
+            val prev = list[existingIdx]
+            list[existingIdx] = prev.copy(title = cleanTitle, url = normalizedUrl, tag = cleanTag)
+            showToast("已更新书签「$cleanTitle」")
+        } else {
+            list.add(
+                0,
+                WebBookmark(
+                    id = "bm_${System.currentTimeMillis()}",
+                    title = cleanTitle,
+                    url = normalizedUrl,
+                    tag = cleanTag.ifBlank { "书签" },
+                ),
+            )
+            showToast("已添加书签「$cleanTitle」")
+        }
+        webBookmarks = list
+        if (initialized) config.saveWebBookmarks(list)
+        closeWebBookmarkDialog()
+        return true
+    }
+
+    fun deleteWebBookmark(bookmarkId: String) {
+        val target = webBookmarks.firstOrNull { it.id == bookmarkId }
+        val updated = webBookmarks.filterNot { it.id == bookmarkId }
+        webBookmarks = updated
+        if (initialized) config.saveWebBookmarks(updated)
+        if (target != null) showToast("已删除书签「${target.title}」")
+    }
+
+    fun restoreDefaultWebBookmarks() {
+        val existingKeys = webBookmarks.map { normalizeBookmarkUrlKey(it.url) }.toSet()
+        val missing = NasConfigStore.DEFAULT_WEB_BOOKMARKS.filterNot { normalizeBookmarkUrlKey(it.url) in existingKeys }
+        val updated = missing + webBookmarks
+        webBookmarks = updated
+        if (initialized) config.saveWebBookmarks(updated)
+        showToast("已恢复默认书签（哔哩哔哩）")
+    }
+
+    fun toggleWebBookmarkForCurrent(currentUrlOverride: String = webCurrentUrl, currentTitleOverride: String = webPageTitle) {
+        val url = currentUrlOverride.trim()
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
+        val key = normalizeBookmarkUrlKey(url)
+        val existing = webBookmarks.indexOfFirst { normalizeBookmarkUrlKey(it.url) == key }
+        val updated = if (existing >= 0) {
+            val removed = webBookmarks[existing]
+            showToast("已取消收藏「${removed.title}」")
+            webBookmarks.filterIndexed { i, _ -> i != existing }
+        } else {
+            val title = currentTitleOverride.trim()
+                .replace("_哔哩哔哩_bilibili", "")
+                .replace("| 在线免费观看 | 红果短剧", "")
+                .replace("_高清免费观看_红果短剧", "")
+                .trim()
+                .ifBlank { url.removePrefix("https://").removePrefix("http://").substringBefore('/') }
+                .take(24)
+            showToast("已添加书签「$title」")
+            listOf(WebBookmark("bm_${System.currentTimeMillis()}", title, url, "收藏")) + webBookmarks
+        }
+        webBookmarks = updated
+        if (initialized) config.saveWebBookmarks(updated)
+    }
+
+    fun clearSniffedWebMedia() {
+        sniffedWebMedia = emptyList()
+    }
+
+    fun recordSniffedWebMedia(item: SniffedWebMedia) {
+        val current = sniffedWebMedia
+        val idx = current.indexOfFirst { it.url == item.url }
+        val updated = if (idx >= 0) {
+            val prev = current[idx]
+            val merged = prev.copy(
+                title = if (item.title.length > prev.title.length && !item.title.startsWith("http")) item.title else prev.title,
+                width = maxOf(prev.width, item.width),
+                height = maxOf(prev.height, item.height),
+                headers = if (item.headers.isNotEmpty()) prev.headers + item.headers else prev.headers,
+                formatTag = item.formatTag.ifBlank { prev.formatTag },
+                suggestedProjection = if (item.suggestedProjection.isVr) item.suggestedProjection else prev.suggestedProjection,
+                suggestedFormat = if (item.suggestedFormat != VideoInputFormat.MONO_2D) item.suggestedFormat else prev.suggestedFormat,
+                isBlobOnly = prev.isBlobOnly && item.isBlobOnly,
+                detectedAtMs = item.detectedAtMs,
+            )
+            current.toMutableList().apply { this[idx] = merged }
+        } else {
+            (listOf(item) + current).take(60)
+        }
+        sniffedWebMedia = updated
+    }
+
+    fun openWebMediaItem(
+        item: SniffedWebMedia,
+        projection: VrProjectionMode = item.suggestedProjection,
+        format: VideoInputFormat = item.suggestedFormat,
+        requestStage: Boolean = projection.isVr,
+        includeSiblingImages: Boolean = item.kind == FileKind.IMAGE,
+    ) {
+        if (item.isBlobOnly || item.url.startsWith("blob:", true)) {
+            showToast("该视频为加密/Blob 分片流，暂不支持直链导出，请在网页内全屏播放")
+            return
+        }
+        val toEntry: (SniffedWebMedia) -> NasEntry = { m ->
+            NasEntry(
+                name = m.title.ifBlank { "网页${m.kind.label}" },
+                path = "webmedia://${m.url}",
+                isDir = false,
+                size = 0L,
+                sizeText = buildList {
+                    if (m.width > 0 && m.height > 0) add("${m.width}×${m.height}")
+                    if (m.formatTag.isNotBlank()) add(m.formatTag)
+                }.joinToString(" · ").ifBlank { "网页媒体" },
+                mtime = m.detectedAtMs / 1000L,
+                kind = m.kind,
+                ext = m.formatTag.lowercase(),
+                isLocal = false,
+                origin = EntryOrigin.WEB,
+                streamUrl = m.url,
+                audioStreamUrl = m.audioStreamUrl,
+                fallbackStreamUrl = m.fallbackUrl,
+                fallbackAudioStreamUrl = m.fallbackAudioStreamUrl,
+                httpHeaders = m.headers,
+                vrHintProjection = m.suggestedProjection.takeIf { it != VrProjectionMode.FLAT },
+                vrHintFormat = m.suggestedFormat.takeIf { it != VideoInputFormat.MONO_2D },
+            )
+        }
+        val entries = if (includeSiblingImages && item.kind == FileKind.IMAGE) {
+            val imgs = sniffedWebMedia.filter { it.kind == FileKind.IMAGE && !it.isBlobOnly }
+            if (imgs.any { it.url == item.url }) imgs.map(toEntry) else listOf(toEntry(item))
+        } else {
+            listOf(toEntry(item))
+        }
+        val startIdx = entries.indexOfFirst { it.streamUrl == item.url }.coerceAtLeast(0)
+        openAdHocMediaEntries(
+            entries = entries,
+            startIndex = startIdx,
+            forcedProjection = projection,
+            forcedFormat = format,
+            requestStage = requestStage,
+        )
+    }
+
+    private fun openAdHocMediaEntries(
+        entries: List<NasEntry>,
+        startIndex: Int,
+        forcedProjection: VrProjectionMode? = null,
+        forcedFormat: VideoInputFormat? = null,
+        requestStage: Boolean = false,
+        initialPositionMs: Long? = null,
+    ) {
+        if (entries.isEmpty()) return
+        stopAudio()
+        mediaPlaylist = entries
+        currentMediaIndex = startIndex.coerceIn(entries.indices)
+        val target = mediaPlaylist[currentMediaIndex]
+        restoreVideoBookmarkState(target)
+        if (initialPositionMs != null && initialPositionMs > 0L) {
+            resumePositionMs = initialPositionMs
+        }
+        if (forcedProjection != null) {
+            vrProjectionMode = forcedProjection
+        }
+        if (forcedFormat != null) {
+            videoInputFormat = forcedFormat
+            if (forcedFormat != VideoInputFormat.MONO_2D && display3DMode == Display3DMode.FLAT_2D) {
+                set3DMode(Display3DMode.STEREO_FLAT)
+            }
+        }
+        resetVrOrientation()
+        videoWantPlaying = true
+        slideshowEnabled = false
+        resetZoom()
+        showStereoTunePanel = false
+        showStageTunePanel = false
+        showMediaTechPanel = false
+        showCinemaPlaylist = false
+        cinemaHudHidden = false
+        refreshStereoStatusLabel()
+        viewerPresentation = ViewerPresentation.INLINE
+        if (requestStage) {
+            pendingOpenStageNonce++
         }
     }
 
@@ -534,17 +984,35 @@ object NasAppStore {
         listError = null
 
         listJob = scope.launch {
-            val res = if (expectedSource == BrowseSource.LOCAL) {
-                val rootPairs = drives.map { it.path to it.label.ifBlank { it.name } }
-                    .ifEmpty { listOf(LocalFileRepository.primaryStoragePath() to "头显内置存储") }
-                LocalFileRepository.list(
-                    path = path,
-                    rootPaths = rootPairs,
-                    sort = sortField,
-                    desc = sortDesc,
-                )
-            } else {
-                api.list(path, sort = sortField, desc = sortDesc)
+            val res = when (expectedSource) {
+                BrowseSource.LOCAL -> {
+                    val rootPairs = drives.map { it.path to it.label.ifBlank { it.name } }
+                        .ifEmpty { listOf(LocalFileRepository.primaryStoragePath() to "头显内置存储") }
+                    LocalFileRepository.list(
+                        path = path,
+                        rootPaths = rootPairs,
+                        sort = sortField,
+                        desc = sortDesc,
+                    )
+                }
+                BrowseSource.CLOUD -> {
+                    val parsed = CloudDriveRepository.parseCloudPath(path)
+                    val mount = parsed?.first?.let { findCloudMount(it) }
+                        ?: activeCloudMountId?.let { findCloudMount(it) }
+                    if (mount == null) {
+                        Result.failure(IllegalStateException("请先在左侧添加或选择一个网盘挂载"))
+                    } else {
+                        activeCloudMountId = mount.id
+                        CloudDriveRepository.list(
+                            mount = mount,
+                            relPath = parsed?.second ?: "/",
+                            sort = sortField,
+                            desc = sortDesc,
+                            trustSelfSignedLan = trustSelfSignedLan,
+                        )
+                    }
+                }
+                else -> api.list(path, sort = sortField, desc = sortDesc)
             }
             if (browseSource != expectedSource) return@launch
             res.onSuccess { data ->
@@ -554,17 +1022,17 @@ object NasAppStore {
                 rawEntries = data.entries
                 totalSizeText = data.totalSizeText
                 readonly = data.readonly
-                if (expectedSource == BrowseSource.LOCAL) {
-                    config.lastLocalPath = data.path
-                } else {
-                    config.lastPath = data.path
+                when (expectedSource) {
+                    BrowseSource.LOCAL -> config.lastLocalPath = data.path
+                    BrowseSource.NAS -> config.lastPath = data.path
+                    else -> Unit
                 }
                 isLoadingList = false
             }.onFailure { err ->
                 isLoadingList = false
                 if (err is NasAuthExpiredException && expectedSource == BrowseSource.NAS) {
                     handleAuthExpired(err.message)
-                } else if (fallbackOnMissing) {
+                } else if (fallbackOnMissing && expectedSource != BrowseSource.CLOUD) {
                     val fb = if (expectedSource == BrowseSource.LOCAL) {
                         quickLinks.lastOrNull()?.path ?: drives.firstOrNull()?.path
                     } else {
@@ -592,6 +1060,9 @@ object NasAppStore {
             openFolder(currentPath)
         } else if (isLocalMode) {
             loadLocalRootsAndInitialFolder()
+        } else if (isCloudMode) {
+            val mount = activeCloudMountId?.let { findCloudMount(it) } ?: cloudMounts.firstOrNull()
+            if (mount != null) openCloudMount(mount)
         } else {
             loadRootsAndInitialFolder()
         }
@@ -650,7 +1121,13 @@ object NasAppStore {
             clearSearch()
             return
         }
-        val base = currentPath.ifBlank { drives.firstOrNull()?.path ?: return }
+        val base = currentPath.ifBlank {
+            if (browseSource == BrowseSource.CLOUD) {
+                activeCloudMountId?.let { CloudDriveRepository.buildCloudPath(it, "/") } ?: return
+            } else {
+                drives.firstOrNull()?.path ?: return
+            }
+        }
         val expectedSource = browseSource
         searchJob?.cancel()
         listJob?.cancel()
@@ -659,10 +1136,15 @@ object NasAppStore {
         isLoadingList = true
         listError = null
         searchJob = scope.launch {
-            val res = if (expectedSource == BrowseSource.LOCAL) {
-                LocalFileRepository.search(base, q, ownPackageName = appContext.packageName)
-            } else {
-                api.search(base, q)
+            val res = when (expectedSource) {
+                BrowseSource.LOCAL -> LocalFileRepository.search(base, q, ownPackageName = appContext.packageName)
+                BrowseSource.CLOUD -> {
+                    val parsed = CloudDriveRepository.parseCloudPath(base)
+                    val mount = parsed?.first?.let { findCloudMount(it) } ?: activeCloudMountId?.let { findCloudMount(it) }
+                    if (mount == null) Result.failure(IllegalStateException("请先选择一个网盘挂载"))
+                    else CloudDriveRepository.search(mount, parsed?.second ?: "/", q, trustSelfSignedLan)
+                }
+                else -> api.search(base, q)
             }
             if (browseSource != expectedSource) return@launch
             res.onSuccess { data ->
@@ -717,11 +1199,13 @@ object NasAppStore {
                     currentMediaIndex = 0
                 }
                 restoreVideoBookmarkState(entry)
+                resetVrOrientation()
                 videoWantPlaying = true
                 slideshowEnabled = false
                 resetZoom()
                 showStereoTunePanel = false
                 showStageTunePanel = false
+                showMediaTechPanel = false
                 showCinemaPlaylist = false
                 cinemaHudHidden = false
                 if (launchDirect3DMode != null) {
@@ -729,6 +1213,9 @@ object NasAppStore {
                 }
                 refreshStereoStatusLabel()
                 viewerPresentation = presentation
+                if (vrProjectionMode.isVr && presentation == ViewerPresentation.INLINE) {
+                    pendingOpenStageNonce++
+                }
             }
             entry.kind == FileKind.AUDIO -> playAudio(entry)
             entry.kind == FileKind.TEXT -> openTextPreview(entry)
@@ -757,19 +1244,28 @@ object NasAppStore {
     }
 
     private fun restoreVideoBookmarkState(entry: NasEntry) {
-        if (entry.kind != FileKind.VIDEO || !initialized) {
+        val (autoProj, autoFmt) = detectVrAndStereoHints("${entry.name} ${entry.streamUrl}")
+        val hintProj = entry.vrHintProjection ?: autoProj
+        val hintFmt = entry.vrHintFormat ?: autoFmt
+
+        if (!initialized) {
             resumePositionMs = 0L
-            videoInputFormat = VideoInputFormat.MONO_2D
+            vrProjectionMode = hintProj
+            videoInputFormat = hintFmt
             return
         }
-        val bm = config.getVideoBookmark(entry.path)
+        val bm = if (entry.kind == FileKind.VIDEO) config.getVideoBookmark(entry.path) else null
         if (bm != null && bm.shouldResume) {
             resumePositionMs = bm.positionMs
             showToast("已续播至 ${formatDurationMs(bm.positionMs)}")
         } else {
             resumePositionMs = 0L
         }
-        videoInputFormat = bm?.inputFormat ?: VideoInputFormat.MONO_2D
+        vrProjectionMode = bm?.vrProjection ?: hintProj
+        videoInputFormat = bm?.inputFormat ?: hintFmt
+        if (videoInputFormat != VideoInputFormat.MONO_2D && display3DMode == Display3DMode.FLAT_2D) {
+            set3DMode(Display3DMode.STEREO_FLAT)
+        }
     }
 
     fun getVideoBookmark(path: String): VideoBookmark? =
@@ -781,6 +1277,9 @@ object NasAppStore {
 
     fun updateVideoInputFormat(format: VideoInputFormat) {
         videoInputFormat = format
+        if (format != VideoInputFormat.MONO_2D && display3DMode == Display3DMode.FLAT_2D) {
+            set3DMode(Display3DMode.STEREO_FLAT)
+        }
         refreshStereoStatusLabel()
         val cur = activeMedia
         if (initialized && cur != null && cur.kind == FileKind.VIDEO) {
@@ -790,9 +1289,47 @@ object NasAppStore {
                 (prev ?: VideoBookmark(resumePositionMs, 0L)).copy(
                     positionMs = resumePositionMs.coerceAtLeast(prev?.positionMs ?: 0L),
                     inputFormat = format,
+                    vrProjection = vrProjectionMode,
                 ),
             )
         }
+    }
+
+    fun updateVrProjectionMode(mode: VrProjectionMode, autoOpenStageIfInline: Boolean = true) {
+        vrProjectionMode = mode
+        resetVrOrientation()
+        refreshStereoStatusLabel()
+        val cur = activeMedia
+        if (initialized && cur != null && cur.kind == FileKind.VIDEO) {
+            val prev = config.getVideoBookmark(cur.path)
+            config.saveVideoBookmark(
+                cur.path,
+                (prev ?: VideoBookmark(resumePositionMs, 0L)).copy(
+                    positionMs = resumePositionMs.coerceAtLeast(prev?.positionMs ?: 0L),
+                    inputFormat = videoInputFormat,
+                    vrProjection = mode,
+                ),
+            )
+        }
+        if (mode.isVr) {
+            showToast("已切换 ${mode.label} 全景球幕 · 自由转头观看")
+            if (autoOpenStageIfInline && viewerPresentation != ViewerPresentation.STAGE_3D) {
+                pendingOpenStageNonce++
+            }
+        }
+    }
+
+    fun updateVrYawOffset(deg: Float) {
+        vrYawOffsetDeg = deg.coerceIn(-180f, 180f)
+    }
+
+    fun updateVrPitchOffset(deg: Float) {
+        vrPitchOffsetDeg = deg.coerceIn(-45f, 75f)
+    }
+
+    fun resetVrOrientation() {
+        vrYawOffsetDeg = 0f
+        vrPitchOffsetDeg = 0f
     }
 
     fun updatePlaybackSpeed(speed: Float) {
@@ -1055,11 +1592,13 @@ object NasAppStore {
                 " (${fps}fps)"
             else -> ""
         }
+        val vrPrefix = if (vrProjectionMode.isVr) "${vrProjectionMode.label} · " else ""
         stereoStatusText = when {
-            activeMedia?.kind == FileKind.VIDEO && videoInputFormat != VideoInputFormat.MONO_2D ->
-                "${videoInputFormat.label}$fpsSuffix"
-            display3DMode == Display3DMode.FLAT_2D -> "2D 原画$fpsSuffix"
-            else -> "3D ${stereoStyle.label}$fpsSuffix"
+            videoInputFormat != VideoInputFormat.MONO_2D && display3DMode != Display3DMode.FLAT_2D ->
+                "$vrPrefix${videoInputFormat.shortLabel}$fpsSuffix"
+            display3DMode == Display3DMode.FLAT_2D ->
+                if (vrProjectionMode.isVr) "${vrProjectionMode.label} 2D$fpsSuffix" else "2D 原画$fpsSuffix"
+            else -> "${vrPrefix}3D ${stereoStyle.label}$fpsSuffix"
         }
     }
 
@@ -1087,10 +1626,15 @@ object NasAppStore {
         textPreviewError = null
         textPreviewLoading = true
         scope.launch {
-            val res = if (entry.isLocal) {
-                LocalFileRepository.readTextPreview(entry.path)
-            } else {
-                api.text(entry.path)
+            val res = when (entry.origin) {
+                EntryOrigin.LOCAL -> LocalFileRepository.readTextPreview(entry.path)
+                EntryOrigin.CLOUD, EntryOrigin.WEB -> {
+                    val mount = if (entry.cloudMountId.isNotBlank()) findCloudMount(entry.cloudMountId) else null
+                    CloudDriveRepository.resolveMediaStream(entry, mount, trustSelfSignedLan).mapCatching { src ->
+                        CloudDriveRepository.fetchTextPreview(src.url, src.headers, trustSelfSignedLan = trustSelfSignedLan).getOrThrow()
+                    }
+                }
+                EntryOrigin.NAS -> api.text(entry.path)
             }
             res.onSuccess { data ->
                 textPreviewContent = data.text
@@ -1098,7 +1642,7 @@ object NasAppStore {
                 textPreviewLoading = false
             }.onFailure { err ->
                 textPreviewLoading = false
-                if (err is NasAuthExpiredException && !entry.isLocal) {
+                if (err is NasAuthExpiredException && entry.origin == EntryOrigin.NAS) {
                     handleAuthExpired(err.message)
                 } else {
                     textPreviewError = friendlyNetworkError(err)
@@ -1131,16 +1675,24 @@ object NasAppStore {
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .build()
                     )
-                    if (entry.isLocal) {
-                        val file = java.io.File(entry.path)
-                        if (!file.exists() || !file.canRead()) {
-                            throw IllegalStateException("无法读取本地音频文件")
+                    when (entry.origin) {
+                        EntryOrigin.LOCAL -> {
+                            val file = java.io.File(entry.path)
+                            if (!file.exists() || !file.canRead()) {
+                                throw IllegalStateException("无法读取本地音频文件")
+                            }
+                            setDataSource(file.path)
                         }
-                        setDataSource(file.path)
-                    } else {
-                        val sig = api.shareSig(entry.path).getOrNull()
-                        val url = api.rawUrl(entry.path, sig = sig)
-                        setDataSource(appContext, Uri.parse(url), api.authHeaders())
+                        EntryOrigin.CLOUD, EntryOrigin.WEB -> {
+                            val mount = if (entry.cloudMountId.isNotBlank()) findCloudMount(entry.cloudMountId) else null
+                            val src = CloudDriveRepository.resolveMediaStream(entry, mount, trustSelfSignedLan).getOrThrow()
+                            setDataSource(appContext, Uri.parse(src.url), src.headers)
+                        }
+                        EntryOrigin.NAS -> {
+                            val sig = api.shareSig(entry.path).getOrNull()
+                            val url = api.rawUrl(entry.path, sig = sig)
+                            setDataSource(appContext, Uri.parse(url), api.authHeaders())
+                        }
                     }
                     setOnPreparedListener { p ->
                         audioBuffering = false

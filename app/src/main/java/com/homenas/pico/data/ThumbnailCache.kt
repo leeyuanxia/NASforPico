@@ -26,12 +26,14 @@ object ThumbnailCache {
 
     fun clear() = synchronized(cache) { cache.evictAll() }
 
-    fun cacheKey(client: NasApiClient, entry: NasEntry, width: Int = 320): String =
-        if (entry.isLocal) "local|${entry.path}|${entry.mtime}|$width"
-        else "${client.baseUrl}|${entry.path}|${entry.mtime}|$width"
+    fun cacheKey(client: NasApiClient, entry: NasEntry, width: Int = 320): String = when (entry.origin) {
+        EntryOrigin.LOCAL -> "local|${entry.path}|${entry.mtime}|$width"
+        EntryOrigin.CLOUD, EntryOrigin.WEB -> "remote|${entry.streamUrl.ifBlank { entry.path }}|${entry.mtime}|$width"
+        EntryOrigin.NAS -> "${client.baseUrl}|${entry.path}|${entry.mtime}|$width"
+    }
 
     fun supportsThumbnail(entry: NasEntry): Boolean =
-        entry.kind == FileKind.IMAGE || (entry.isLocal && entry.kind == FileKind.VIDEO)
+        entry.kind == FileKind.IMAGE || (entry.origin == EntryOrigin.LOCAL && entry.kind == FileKind.VIDEO)
 
     suspend fun getOrLoad(
         client: NasApiClient,
@@ -43,10 +45,19 @@ object ThumbnailCache {
         get(key)?.let { return it }
         return fetchSemaphore.withPermit {
             get(key)?.let { return@withPermit it }
-            val bmp = if (entry.isLocal) {
-                LocalFileRepository.decodeLocalThumbnail(entry, width)
-            } else {
-                client.fetchThumbnail(entry.path, width)
+            val bmp = when (entry.origin) {
+                EntryOrigin.LOCAL -> LocalFileRepository.decodeLocalThumbnail(entry, width)
+                EntryOrigin.CLOUD, EntryOrigin.WEB -> {
+                    val u = entry.streamUrl
+                    if (u.isBlank()) null
+                    else CloudDriveRepository.fetchImageBitmap(
+                        url = u,
+                        headers = entry.httpHeaders,
+                        maxDimension = width,
+                        trustSelfSignedLan = client.trustSelfSignedLan,
+                    ).getOrNull()
+                }
+                EntryOrigin.NAS -> client.fetchThumbnail(entry.path, width)
             } ?: return@withPermit null
             val imageBitmap = bmp.asImageBitmap()
             synchronized(cache) { cache.put(key, imageBitmap) }

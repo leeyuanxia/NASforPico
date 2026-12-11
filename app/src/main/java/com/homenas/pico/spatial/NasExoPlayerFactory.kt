@@ -48,6 +48,7 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import com.homenas.pico.data.AudioTrackOption
 import com.homenas.pico.data.DecoderMode
 import com.homenas.pico.data.HdrMode
+import com.homenas.pico.data.NasApiClient
 import com.homenas.pico.data.NasEntry
 import com.homenas.pico.data.SpatialAudioModePref
 import com.homenas.pico.data.SubtitleTrackOption
@@ -433,6 +434,24 @@ object NasExoPlayerFactory {
     }
 
     @OptIn(UnstableApi::class)
+    fun createMediaSourceFactory(
+        authHeaders: Map<String, String>,
+        trustSelfSignedLan: Boolean,
+    ): DefaultMediaSourceFactory {
+        val dsFactory = DataSource.Factory {
+            RoutingLanHttpDataSource(
+                authHeaders = authHeaders,
+                trustSelfSignedLan = trustSelfSignedLan,
+            )
+        }
+        // Enable full Matroska Cues index seeking for huge (80+ GB) 4K MKV files over HTTP Range!
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setMatroskaExtractorFlags(0)
+            .setConstantBitrateSeekingEnabled(true)
+        return DefaultMediaSourceFactory(dsFactory, extractorsFactory)
+    }
+
+    @OptIn(UnstableApi::class)
     fun create(
         context: Context,
         authHeaders: Map<String, String>,
@@ -445,19 +464,7 @@ object NasExoPlayerFactory {
     ): ExoPlayer {
         logFfmpegCapabilitiesOnce()
 
-        val dsFactory = DataSource.Factory {
-            RoutingLanHttpDataSource(
-                authHeaders = authHeaders,
-                trustSelfSignedLan = trustSelfSignedLan,
-            )
-        }
-
-        // Enable full Matroska Cues index seeking for huge (80+ GB) 4K MKV files over HTTP Range!
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setMatroskaExtractorFlags(0)
-            .setConstantBitrateSeekingEnabled(true)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractorsFactory)
+        val mediaSourceFactory = createMediaSourceFactory(authHeaders, trustSelfSignedLan)
 
         // 96 MB RAM ring buffer with 256 KB segments: holds ~9.5s of 81.5 Mbps 4K remux without stall!
         val allocator = DefaultAllocator(/* trimOnReset= */ true, /* individualAllocationSize= */ 256 * 1024)
@@ -944,13 +951,21 @@ private class RoutingLanHttpDataSource(
     private val trustSelfSignedLan: Boolean,
 ) : BaseDataSource(/* isNetwork= */ true) {
 
+    private val effectiveUserAgent: String = authHeaders.entries
+        .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+        ?.value?.takeIf { it.isNotBlank() }
+        ?: "HomeNAS-PicoSpatial/2.1"
+
+    private val filteredHeaders: Map<String, String> = authHeaders
+        .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+
     private val defaultHttp: HttpDataSource = DefaultHttpDataSource.Factory()
         .setConnectTimeoutMs(20_000)
         .setReadTimeoutMs(30_000)
         .setAllowCrossProtocolRedirects(true)
         .setKeepPostFor302Redirects(true)
-        .setUserAgent("HomeNAS-PicoSpatial/2.0")
-        .setDefaultRequestProperties(authHeaders)
+        .setUserAgent(effectiveUserAgent)
+        .setDefaultRequestProperties(filteredHeaders)
         .createDataSource()
 
     private val localFileSource = FileDataSource()
@@ -971,7 +986,9 @@ private class RoutingLanHttpDataSource(
         }
         usingLocalFile = false
         val isHttps = scheme == "https"
-        if (!isHttps || !trustSelfSignedLan) {
+        val host = dataSpec.uri.host.orEmpty()
+        // Only bypass TLS cert checks on private LAN/loopback hosts; public cloud/web HTTPS uses full system TLS!
+        if (!isHttps || !trustSelfSignedLan || !NasApiClient.isPrivateOrLoopbackHost(host)) {
             usingCustomHttps = false
             openedUri = dataSpec.uri
             return defaultHttp.open(dataSpec)

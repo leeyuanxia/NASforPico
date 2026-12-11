@@ -49,9 +49,12 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.MergingMediaSource
 import com.homenas.pico.data.CinemaEnvironment
+import com.homenas.pico.data.CloudDriveRepository
 import com.homenas.pico.data.DecoderMode
 import com.homenas.pico.data.Display3DMode
+import com.homenas.pico.data.EntryOrigin
 import com.homenas.pico.data.FileKind
 import com.homenas.pico.data.FrameInterpMode
 import com.homenas.pico.data.HdrMode
@@ -62,6 +65,7 @@ import com.homenas.pico.data.SpatialAudioModePref
 import com.homenas.pico.data.StereoStyle
 import com.homenas.pico.data.VideoBookmark
 import com.homenas.pico.data.VideoInputFormat
+import com.homenas.pico.data.VrProjectionMode
 import com.homenas.pico.state.NasAppStore
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
@@ -144,6 +148,7 @@ class SpatialPlaybackHandle {
     internal var stallAnchorNs: Long = 0L
     internal var lastTrackSwitchNs: Long = 0L
     internal var autoRecoverAttempts: Int = 0
+    internal var ioAutoRetries: Int = 0
     internal var preferredAudioGroup: Int = -1
     internal var preferredAudioTrack: Int = -1
     internal var preferredSubtitleGroup: Int = -1
@@ -186,6 +191,7 @@ class SpatialPlaybackHandle {
                 subtitleTrack = preferredSubtitleTrack,
                 subtitleDisabled = preferredSubtitleDisabled,
                 inputFormat = NasAppStore.videoInputFormat,
+                vrProjection = NasAppStore.vrProjectionMode,
             ),
         )
     }
@@ -431,8 +437,9 @@ private class ActivePipelineHolder(
     val outputSurface: Surface?,
     val stereoPipeline: StereoSurfacePipeline?,
     val videoMaterial: VideoMaterial,
-    val videoComponent: VideoComponent,
+    var videoComponent: VideoComponent,
     val usingDirectFallback: Boolean,
+    var boundVrProjection: VrProjectionMode = VrProjectionMode.FLAT,
 ) {
     fun dispose() {
         runCatching { stereoPipeline?.close() }
@@ -474,6 +481,9 @@ fun SpatialMediaScene(
     videoInputFormat: VideoInputFormat,
     resetAngleNonce: Int,
     modifier: Modifier = Modifier,
+    vrProjectionMode: VrProjectionMode = NasAppStore.vrProjectionMode,
+    vrYawOffsetDeg: Float = NasAppStore.vrYawOffsetDeg,
+    vrPitchOffsetDeg: Float = NasAppStore.vrPitchOffsetDeg,
     decoderMode: DecoderMode = NasAppStore.decoderMode,
     hdrMode: HdrMode = NasAppStore.hdrMode,
     spatialAudioMode: SpatialAudioModePref = NasAppStore.spatialAudioMode,
@@ -520,9 +530,10 @@ fun SpatialMediaScene(
 
     val context = LocalContext.current
     val isVideo = entry.kind == FileKind.VIDEO
-    // Pipeline key depends ONLY on Image vs Video — switching 2D->3D / Native SBS / Native TB
-    // happens inside the GPU shader with ZERO player restart and ZERO position loss!
-    val pipelineKey = if (isVideo) "VID" else "IMG"
+    val activeVrInStage = isStage && vrProjectionMode.isVr
+    // Pipeline key separates Video vs Image and VR Dome (3840x1920) vs Flat/Curved Cinema (3840x1080).
+    // Switching 2D->3D / Native SBS / Native TB and VR 180° <-> VR 360° runs in-place with ZERO restart!
+    val pipelineKey = "${if (isVideo) "VID" else "IMG"}_${if (activeVrInStage) "VR" else "FLAT"}"
 
     val latestIsVideo by rememberUpdatedState(isVideo)
     val latestZoom by rememberUpdatedState(imageZoom)
@@ -555,6 +566,9 @@ fun SpatialMediaScene(
     // (same BufferQueue/UBWC path as our 4K movie screen — zero vkutils DMABUFHEAPS rainbow glare!).
     val skyMeshes = remember(isStage) {
         if (isStage) CinemaDomeMeshes(radiusMeters = CinemaSkyboxHelper.DEFAULT_DOME_RADIUS_M) else null
+    }
+    val vrDomeMeshes = remember(isStage) {
+        if (isStage) VrDomeMeshes(radiusMeters = 8.0f) else null
     }
     var activeBaseSkySlot by remember(isStage) { mutableStateOf<SkySurfaceSlot?>(null) }
     var activeFrontSkySlot by remember(isStage) { mutableStateOf<SkySurfaceSlot?>(null) }
@@ -664,7 +678,7 @@ fun SpatialMediaScene(
 
     var spatialAttached by remember { mutableStateOf(false) }
 
-    val wantSkyTracking = isStage && spatialAttached && stageEnvironment.isPhotoSky && foveatedSkyEnabled
+    val wantSkyTracking = isStage && spatialAttached && !activeVrInStage && stageEnvironment.isPhotoSky && foveatedSkyEnabled
     DisposableEffect(wantSkyTracking, hmdTracker) {
         if (wantSkyTracking && hmdTracker != null) {
             runCatching { hmdTracker.start() }
@@ -746,6 +760,7 @@ fun SpatialMediaScene(
                 pendingRetireSkyMeshes.clear()
             }
             runCatching { skyMeshes?.close() }
+            runCatching { vrDomeMeshes?.close() }
             runCatching { floorMat?.close() }
             runCatching { floorMesh?.close() }
             runCatching { backdropMat?.close() }
@@ -788,8 +803,13 @@ fun SpatialMediaScene(
     //            real-time eye gaze (`EyeTrackingProvider`) or head direction (`HMDTrackingProvider`).
     //            The panorama itself NEVER moves with the head — only the high-res tile window slides!
     // - Static mode (`foveatedSkyEnabled == false`): full `8192×5120` 16K front + `8192×4096` 8K rear (288 MB).
-    LaunchedEffect(spatialAttached, stageEnvironment, foveatedSkyEnabled) {
+    LaunchedEffect(spatialAttached, stageEnvironment, foveatedSkyEnabled, activeVrInStage) {
         if (!isStage || !spatialAttached) return@LaunchedEffect
+        if (activeVrInStage) {
+            skyEntity?.let { if (it.valid) it.enabled = false }
+            skyFrontEntity?.let { if (it.valid) it.enabled = false }
+            return@LaunchedEffect
+        }
         val meshes = skyMeshes ?: return@LaunchedEffect
         val targetAsset = stageEnvironment.assetPath
 
@@ -1287,8 +1307,22 @@ fun SpatialMediaScene(
 
     // Coordinate 360° cinema skybox dimming veil (r = 12 m inside r = 18 m sky) vs passthrough/darkroom.
     // NEVER drop to transparent passthrough while a photo skybox is loading or switching!
-    LaunchedEffect(spatialAttached, backdropMat, backdropOpaqueMat, floorMat, stageDimming, stageEnvironment, loadedSkyAsset, skySlotGen) {
+    LaunchedEffect(spatialAttached, backdropMat, backdropOpaqueMat, floorMat, stageDimming, stageEnvironment, loadedSkyAsset, skySlotGen, activeVrInStage) {
         if (!isStage || !spatialAttached) return@LaunchedEffect
+        if (activeVrInStage) {
+            // In VR 180° / VR 360° dome playback, surround the exterior with pure black so rear hemisphere has zero passthrough bleed!
+            skyEntity?.let { if (it.valid) it.enabled = false }
+            skyFrontEntity?.let { if (it.valid) it.enabled = false }
+            floorEntity?.let { if (it.valid) it.enabled = false }
+            if (backingEntity != null && backingEntity.valid && backdropMesh != null) {
+                if (!usingOpaqueBackdrop && backdropOpaqueMat != null) {
+                    usingOpaqueBackdrop = true
+                    backingEntity.components.set(ModelComponent(backdropMesh, backdropOpaqueMat))
+                }
+                backingEntity.enabled = true
+            }
+            return@LaunchedEffect
+        }
         val dim = stageDimming.coerceIn(0f, 1.0f)
         val hasAnyPhotoSky = activeBaseSkySlot?.isValid == true && loadedSkyAsset != null
         val isSwitchingPhotoSky = stageEnvironment.isPhotoSky && loadedSkyAsset != stageEnvironment.assetPath
@@ -1372,7 +1406,7 @@ fun SpatialMediaScene(
         }
     }
     LaunchedEffect(playback, videoInputFormat, isVideo) {
-        if (isVideo) playback.updateAspectForFormat(videoInputFormat)
+        playback.updateAspectForFormat(videoInputFormat)
     }
     LaunchedEffect(pipelineGen, isVideo, hdrMode, rawHdrTransfer, frameInterpMode) {
         if (isVideo) {
@@ -1437,12 +1471,12 @@ fun SpatialMediaScene(
             return@DisposableEffect onDispose {}
         }
 
-        val sizeLadder = if (isVideo) {
-            listOf(3840 to 1080, 2560 to 1080, 1920 to 1080)
-        } else {
-            listOf(3840 to 1440, 2560 to 1440, 1920 to 1080)
+        val sizeLadder = when {
+            activeVrInStage -> listOf(3840 to 1920, 3840 to 1440, 2560 to 1280, 1920 to 1080)
+            isVideo -> listOf(3840 to 1080, 2560 to 1080, 1920 to 1080)
+            else -> listOf(3840 to 1440, 2560 to 1440, 1920 to 1080)
         }
-        val bufCount = if (isVideo) 4 else 3
+        val bufCount = if (isVideo && !activeVrInStage) 4 else 3
 
         var chosenSrt: SurfaceRenderTexture? = null
         var chosenSurf: Surface? = null
@@ -1486,7 +1520,8 @@ fun SpatialMediaScene(
                     strength = stereoStrength,
                     convergence = convergence,
                     swapEyes = swapEyes,
-                    inputFormat = if (isVideo) videoInputFormat else VideoInputFormat.MONO_2D,
+                    inputFormat = videoInputFormat,
+                    isVrProjection = activeVrInStage,
                 )
                 if (isVideo) {
                     candidate.updateVideoEnhancements(
@@ -1515,7 +1550,12 @@ fun SpatialMediaScene(
             vMat.bindSurfaceRenderTexture(finalSrt)
         }
 
-        val vc = VideoComponent(meshController.meshResource, vMat)
+        val initialMesh = if (activeVrInStage) {
+            vrDomeMeshes?.meshFor(vrProjectionMode) ?: meshController.meshResource
+        } else {
+            meshController.meshResource
+        }
+        val vc = VideoComponent(initialMesh, vMat)
         runCatching {
             vc.setDisplayMode(
                 if (dimMode == VideoDimensionMode.MONO) DisplayMode.MONO
@@ -1540,6 +1580,7 @@ fun SpatialMediaScene(
             videoMaterial = vMat,
             videoComponent = vc,
             usingDirectFallback = fallback,
+            boundVrProjection = if (activeVrInStage) vrProjectionMode else VrProjectionMode.FLAT,
         )
         activePipeline = holder
         playback.stereoPipelineRef = pipe
@@ -1554,6 +1595,27 @@ fun SpatialMediaScene(
         }
     }
 
+    // Instant in-place VR 180° <-> VR 360° dome mesh swap with ZERO player restart!
+    LaunchedEffect(pipelineGen, vrProjectionMode, activeVrInStage) {
+        val holder = activePipeline ?: return@LaunchedEffect
+        if (!activeVrInStage || holder.boundVrProjection == vrProjectionMode) return@LaunchedEffect
+        val nextMesh = vrDomeMeshes?.meshFor(vrProjectionMode) ?: return@LaunchedEffect
+        if (holder.mediaEntity.valid && holder.videoMaterial.valid) {
+            val newVc = VideoComponent(nextMesh, holder.videoMaterial)
+            runCatching {
+                newVc.setDisplayMode(
+                    if (holder.usingDirectFallback) DisplayMode.MONO
+                    else if (stereoActive) DisplayMode.STEREO
+                    else DisplayMode.MONO
+                )
+            }
+            holder.mediaEntity.components.set(newVc)
+            holder.videoComponent = newVc
+            holder.boundVrProjection = vrProjectionMode
+            Log.i(TAG, "Swapped VR dome mesh live -> $vrProjectionMode (zero restart)")
+        }
+    }
+
     // Push real-time stereo & source format params straight to the GPU shader (<0.5 ms, zero restart!)
     LaunchedEffect(
         pipelineGen,
@@ -1564,6 +1626,7 @@ fun SpatialMediaScene(
         swapEyes,
         videoInputFormat,
         isVideo,
+        activeVrInStage,
     ) {
         val holder = activePipeline ?: return@LaunchedEffect
         runCatching {
@@ -1579,7 +1642,8 @@ fun SpatialMediaScene(
             strength = stereoStrength,
             convergence = convergence,
             swapEyes = swapEyes,
-            inputFormat = if (isVideo) videoInputFormat else VideoInputFormat.MONO_2D,
+            inputFormat = videoInputFormat,
+            isVrProjection = activeVrInStage,
         )
         val pipe = holder.stereoPipeline
         NasAppStore.refreshStereoStatusLabel(
@@ -1600,7 +1664,11 @@ fun SpatialMediaScene(
 
     // Save exact playback position when switching entry, HW<->SW decoder, spatial audio mode, or stall recovery
     val videoEngineKey = if (isVideo) "${decoderMode.name}|${spatialAudioMode.name}|$engineReloadNonce" else "IMG"
-    DisposableEffect(entry.path, pipelineKey, playback, videoEngineKey) {
+    val mediaIdentityKey = "${entry.path}|${entry.streamUrl}|${entry.audioStreamUrl}"
+    LaunchedEffect(mediaIdentityKey) {
+        playback.ioAutoRetries = 0
+    }
+    DisposableEffect(mediaIdentityKey, pipelineKey, playback, videoEngineKey) {
         playback.onRequestEngineReload = { engineReloadNonce++ }
         onDispose {
             playback.onRequestEngineReload = null
@@ -1609,7 +1677,7 @@ fun SpatialMediaScene(
     }
 
     // Load media (Image or Streaming Video via Media3 ExoPlayer + FFmpeg Dolby Audio)
-    LaunchedEffect(entry.path, pipelineKey, pipelineGen, playback, videoEngineKey) {
+    LaunchedEffect(mediaIdentityKey, pipelineKey, pipelineGen, playback, videoEngineKey) {
         val holder = activePipeline ?: return@LaunchedEffect
         if (holder.pipelineKey != pipelineKey) return@LaunchedEffect
 
@@ -1628,16 +1696,30 @@ fun SpatialMediaScene(
         Log.i(TAG, "Loading media path=${entry.path} isVideo=$isVideo decoder=$decoderMode gen=$pipelineGen")
 
         if (!isVideo) {
-            val res = if (entry.isLocal) {
-                LocalFileRepository.decodeLocalImage(entry.path, maxDimension = 3072)
-            } else {
-                NasAppStore.api.fetchImageBitmap(entry.path, maxDimension = 3072)
+            val imgMaxDim = if (activeVrInStage) 4096 else 3072
+            val res = when (entry.origin) {
+                EntryOrigin.LOCAL -> LocalFileRepository.decodeLocalImage(entry.path, maxDimension = imgMaxDim)
+                EntryOrigin.CLOUD, EntryOrigin.WEB -> {
+                    val mount = if (entry.cloudMountId.isNotBlank()) NasAppStore.findCloudMount(entry.cloudMountId) else null
+                    CloudDriveRepository.resolveMediaStream(entry, mount, NasAppStore.trustSelfSignedLan)
+                        .mapCatching { src ->
+                            CloudDriveRepository.fetchImageBitmap(
+                                url = src.url,
+                                headers = src.headers,
+                                maxDimension = imgMaxDim,
+                                trustSelfSignedLan = NasAppStore.trustSelfSignedLan,
+                            ).getOrThrow()
+                        }
+                }
+                EntryOrigin.NAS -> NasAppStore.api.fetchImageBitmap(entry.path, maxDimension = imgMaxDim)
             }
             res.onSuccess { bmp ->
                 try {
                     if (activePipeline !== holder || !holder.mediaEntity.valid) return@onSuccess
-                    val aspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
-                    playback.videoAspect = aspect
+                    playback.rawVideoWidth = bmp.width
+                    playback.rawVideoHeight = bmp.height
+                    playback.updateAspectForFormat(latestVideoInputFormat)
+                    val aspect = playback.videoAspect
                     playback.mediaResolutionText = "${bmp.width}×${bmp.height}"
                     val (w, h) = fitMeters(
                         aspect,
@@ -1660,9 +1742,10 @@ fun SpatialMediaScene(
                             strength = stereoStrength,
                             convergence = convergence,
                             swapEyes = swapEyes,
-                            inputFormat = VideoInputFormat.MONO_2D,
+                            inputFormat = latestVideoInputFormat,
+                            isVrProjection = activeVrInStage,
                         )
-                        pipe.updateZoomPan(imageZoom, imagePanX, imagePanY)
+                        pipe.updateZoomPan(if (activeVrInStage) 1f else imageZoom, if (activeVrInStage) 0f else imagePanX, if (activeVrInStage) 0f else imagePanY)
                         pipe.uploadImageBitmap(bmp)
                     } else {
                         holder.outputSurface?.let { surf ->
@@ -1705,19 +1788,41 @@ fun SpatialMediaScene(
 
             val streamUri: android.net.Uri
             val headers: Map<String, String>
-            if (entry.isLocal) {
-                val localFile = java.io.File(entry.path)
-                if (!localFile.exists() || !localFile.canRead()) {
-                    playback.isLoading = false
-                    playback.errorMessage = "无法读取本地视频文件，请确认文件存在且已授予存储权限"
-                    return@LaunchedEffect
+            when (entry.origin) {
+                EntryOrigin.LOCAL -> {
+                    val localFile = java.io.File(entry.path)
+                    if (!localFile.exists() || !localFile.canRead()) {
+                        playback.isLoading = false
+                        playback.errorMessage = "无法读取本地视频文件，请确认文件存在且已授予存储权限"
+                        return@LaunchedEffect
+                    }
+                    streamUri = android.net.Uri.fromFile(localFile)
+                    headers = emptyMap()
                 }
-                streamUri = android.net.Uri.fromFile(localFile)
-                headers = emptyMap()
-            } else {
-                val sig = NasAppStore.api.shareSig(entry.path).getOrNull()
-                streamUri = android.net.Uri.parse(NasAppStore.api.rawUrl(entry.path, sig = sig))
-                headers = NasAppStore.api.authHeaders()
+                EntryOrigin.CLOUD, EntryOrigin.WEB -> {
+                    val useFallbackVideo = entry.origin == EntryOrigin.WEB &&
+                        playback.ioAutoRetries > 0 &&
+                        entry.fallbackStreamUrl.isNotBlank()
+                    val effectiveEntry = if (useFallbackVideo) {
+                        entry.copy(streamUrl = entry.fallbackStreamUrl)
+                    } else {
+                        entry
+                    }
+                    val mount = if (effectiveEntry.cloudMountId.isNotBlank()) NasAppStore.findCloudMount(effectiveEntry.cloudMountId) else null
+                    val resolved = CloudDriveRepository.resolveMediaStream(effectiveEntry, mount, NasAppStore.trustSelfSignedLan)
+                    val src = resolved.getOrElse { err ->
+                        playback.isLoading = false
+                        playback.errorMessage = "解析在线视频地址失败：${NasAppStore.friendlyNetworkError(err)}"
+                        return@LaunchedEffect
+                    }
+                    streamUri = android.net.Uri.parse(src.url)
+                    headers = src.headers
+                }
+                EntryOrigin.NAS -> {
+                    val sig = NasAppStore.api.shareSig(entry.path).getOrNull()
+                    streamUri = android.net.Uri.parse(NasAppStore.api.rawUrl(entry.path, sig = sig))
+                    headers = NasAppStore.api.authHeaders()
+                }
             }
             val startPos = NasAppStore.resumePositionMs.coerceAtLeast(0L)
             val wantPlay = NasAppStore.videoWantPlaying
@@ -1914,8 +2019,11 @@ fun SpatialMediaScene(
                             holder.mediaEntity.enabled = true
                         }
                         playback.isLoading = false
+                        val actual = player.currentPosition.coerceAtLeast(0L)
+                        // Reset stall clock once first frame renders so initial buffering never triggers a false nudge!
+                        playback.stallAnchorMs = actual
+                        playback.stallAnchorNs = System.nanoTime()
                         if (playback.pendingSeekTargetMs >= 0L) {
-                            val actual = player.currentPosition.coerceAtLeast(0L)
                             Log.i(TAG, "Seek rendered first frame actualMs=$actual (target=${playback.pendingSeekTargetMs})")
                             playback.clearPendingSeek(actual)
                         }
@@ -1934,8 +2042,10 @@ fun SpatialMediaScene(
                                 if (holder.mediaEntity.valid) holder.mediaEntity.enabled = true
                                 playback.isLoading = false
                                 playback.isBuffering = false
+                                val actual = player.currentPosition.coerceAtLeast(0L)
+                                playback.stallAnchorMs = actual
+                                playback.stallAnchorNs = System.nanoTime()
                                 if (playback.pendingSeekTargetMs >= 0L) {
-                                    val actual = player.currentPosition.coerceAtLeast(0L)
                                     Log.i(TAG, "Seek STATE_READY actualMs=$actual (target=${playback.pendingSeekTargetMs})")
                                     playback.clearPendingSeek(actual)
                                 }
@@ -1975,6 +2085,27 @@ fun SpatialMediaScene(
 
                     override fun onPlayerError(error: PlaybackException) {
                         if (activePipeline !== holder) return
+                        val isTransientIo = error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                        if ((entry.origin == EntryOrigin.WEB || entry.origin == EntryOrigin.CLOUD) &&
+                            isTransientIo &&
+                            playback.ioAutoRetries < 2
+                        ) {
+                            playback.ioAutoRetries++
+                            val keepPos = player.currentPosition.takeIf { it > 0L } ?: startPos
+                            NasAppStore.resumePositionMs = keepPos
+                            NasAppStore.videoWantPlaying = true
+                            Log.w(
+                                TAG,
+                                "Transient web IO error (${error.errorCodeName}) -> silent CDN failover retry #${playback.ioAutoRetries} @ ${keepPos}ms",
+                            )
+                            playback.isBuffering = true
+                            engineReloadNonce++
+                            return
+                        }
                         Log.e(TAG, "ExoPlayer error code=${error.errorCodeName} msg=${error.message}", error)
                         playback.isLoading = false
                         playback.isBuffering = false
@@ -2000,16 +2131,27 @@ fun SpatialMediaScene(
                 playback.desiredSpeed = latestSpeed
                 player.playbackParameters = PlaybackParameters(latestSpeed)
                 // Attach matching external sidecar subtitles (.srt / .ass / .ssa / .vtt) from same folder
-                val sidecars = NasExoPlayerFactory.findSidecarSubtitles(entry, NasAppStore.rawEntries)
+                val sidecars = if (entry.origin == EntryOrigin.WEB) {
+                    emptyList()
+                } else {
+                    NasExoPlayerFactory.findSidecarSubtitles(entry, NasAppStore.rawEntries)
+                }
                 val mediaItem = if (sidecars.isEmpty()) {
                     MediaItem.fromUri(streamUri)
                 } else {
-                    val subConfigs = sidecars.mapIndexed { idx, (subEntry, mime) ->
-                        val subUri = if (subEntry.isLocal) {
-                            android.net.Uri.fromFile(java.io.File(subEntry.path))
-                        } else {
-                            val subSig = NasAppStore.api.shareSig(subEntry.path).getOrNull()
-                            android.net.Uri.parse(NasAppStore.api.rawUrl(subEntry.path, sig = subSig))
+                    val subConfigs = sidecars.mapIndexedNotNull { idx, (subEntry, mime) ->
+                        val subUri = when (subEntry.origin) {
+                            EntryOrigin.LOCAL -> android.net.Uri.fromFile(java.io.File(subEntry.path))
+                            EntryOrigin.CLOUD -> {
+                                val subMount = if (subEntry.cloudMountId.isNotBlank()) NasAppStore.findCloudMount(subEntry.cloudMountId) else null
+                                val r = CloudDriveRepository.resolveMediaStream(subEntry, subMount, NasAppStore.trustSelfSignedLan).getOrNull()
+                                r?.url?.takeIf { it.isNotBlank() }?.let { android.net.Uri.parse(it) } ?: return@mapIndexedNotNull null
+                            }
+                            EntryOrigin.WEB -> subEntry.streamUrl.takeIf { it.isNotBlank() }?.let { android.net.Uri.parse(it) } ?: return@mapIndexedNotNull null
+                            EntryOrigin.NAS -> {
+                                val subSig = NasAppStore.api.shareSig(subEntry.path).getOrNull()
+                                android.net.Uri.parse(NasAppStore.api.rawUrl(subEntry.path, sig = subSig))
+                            }
                         }
                         val stem = entry.name.substringBeforeLast('.')
                         val suffix = subEntry.name.substringBeforeLast('.').removePrefix(stem).trim('.', '_', '-', ' ')
@@ -2020,12 +2162,43 @@ fun SpatialMediaScene(
                             .setSelectionFlags(if (idx == 0) C.SELECTION_FLAG_DEFAULT else 0)
                             .build()
                     }
-                    MediaItem.Builder()
-                        .setUri(streamUri)
-                        .setSubtitleConfigurations(subConfigs)
-                        .build()
+                    if (subConfigs.isEmpty()) {
+                        MediaItem.fromUri(streamUri)
+                    } else {
+                        MediaItem.Builder()
+                            .setUri(streamUri)
+                            .setSubtitleConfigurations(subConfigs)
+                            .build()
+                    }
                 }
-                player.setMediaItem(mediaItem, startPos)
+                val separateAudioUrl = if (entry.origin == EntryOrigin.WEB &&
+                    playback.ioAutoRetries > 0 &&
+                    entry.fallbackAudioStreamUrl.isNotBlank()
+                ) {
+                    entry.fallbackAudioStreamUrl.trim()
+                } else {
+                    entry.audioStreamUrl.trim()
+                }
+                if (separateAudioUrl.isNotEmpty()) {
+                    val msFactory = NasExoPlayerFactory.createMediaSourceFactory(
+                        authHeaders = headers,
+                        trustSelfSignedLan = NasAppStore.trustSelfSignedLan,
+                    )
+                    val videoSource = msFactory.createMediaSource(mediaItem)
+                    val audioSource = msFactory.createMediaSource(
+                        MediaItem.fromUri(android.net.Uri.parse(separateAudioUrl))
+                    )
+                    val merged = MergingMediaSource(
+                        /* adjustPeriodTimeOffsets= */ true,
+                        /* clipDurations= */ true,
+                        videoSource,
+                        audioSource,
+                    )
+                    player.setMediaSource(merged, startPos)
+                    Log.i(TAG, "Prepared dual-track MergingMediaSource (video+audio) startPos=${startPos}ms")
+                } else {
+                    player.setMediaItem(mediaItem, startPos)
+                }
                 if (startPos > 500L) {
                     playback.positionMs = startPos
                 }
@@ -2325,18 +2498,30 @@ fun SpatialMediaScene(
             }
 
             hostEntity.components[TransformComponent::class.java]?.apply {
-                position = if (isStage) stageCenter else Vector3(0f, measuredCenterY, 0f)
-                setEulerAngles(EulerAngles(basePitchDeg, 0f, 0f))
+                if (activeVrInStage) {
+                    position = Vector3(0f, 1.54f, 0f)
+                    setEulerAngles(EulerAngles(vrPitchOffsetDeg, vrYawOffsetDeg, 0f))
+                } else {
+                    position = if (isStage) stageCenter else Vector3(0f, measuredCenterY, 0f)
+                    setEulerAngles(EulerAngles(basePitchDeg, 0f, 0f))
+                }
             }
             if (enablePointerInteraction && hitEntity.valid) {
-                val marginFactor = if (isStage || fullHitArea) 1.00f else 0.82f
-                hitEntity.components[TransformComponent::class.java]?.apply {
-                    position = Vector3(0f, 0f, if (isStage) 0f else -0.015f)
-                    scaleVector = Vector3(
-                        (fitW * marginFactor).coerceAtLeast(0.08f),
-                        (fitH * marginFactor).coerceAtLeast(0.08f),
-                        1f,
-                    )
+                if (activeVrInStage) {
+                    hitEntity.components[TransformComponent::class.java]?.apply {
+                        position = Vector3(0f, 0f, -2.6f)
+                        scaleVector = Vector3(3.4f, 2.2f, 1f)
+                    }
+                } else {
+                    val marginFactor = if (isStage || fullHitArea) 1.00f else 0.82f
+                    hitEntity.components[TransformComponent::class.java]?.apply {
+                        position = Vector3(0f, 0f, if (isStage) 0f else -0.015f)
+                        scaleVector = Vector3(
+                            (fitW * marginFactor).coerceAtLeast(0.08f),
+                            (fitH * marginFactor).coerceAtLeast(0.08f),
+                            1f,
+                        )
+                    }
                 }
             }
             if (dockAttachmentId != null) {

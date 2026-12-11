@@ -22,6 +22,60 @@ class NasConfigStore(context: Context) {
                 // Migrate audio mode to rock-solid Dolby 5.1->2.0 center-preserving CINEMA_SURROUND
                 editor.putString(KEY_SPATIAL_AUDIO_MODE, SpatialAudioModePref.CINEMA_SURROUND.name)
             }
+            if (ver < 4) {
+                // Keep only Bilibili PC web as default preset site; preserve any user-added custom bookmarks
+                val legacyPresetIds = setOf("bm_yt_vr", "bm_vimeo_360", "bm_unsplash", "bm_nasa", "bm_bing")
+                val existing = getWebBookmarks().filterNot { it.id in legacyPresetIds }
+                val cleaned = if (existing.any { it.id == "bm_bili" }) {
+                    existing.map { if (it.id == "bm_bili") DEFAULT_WEB_BOOKMARKS.first() else it }
+                } else {
+                    DEFAULT_WEB_BOOKMARKS + existing
+                }
+                val arr = org.json.JSONArray()
+                cleaned.forEach { b ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", b.id)
+                            put("title", b.title)
+                            put("url", b.url)
+                            put("tag", b.tag)
+                        }
+                    )
+                }
+                editor.putString(KEY_WEB_BOOKMARKS, arr.toString())
+                editor.putBoolean(KEY_WEB_DESKTOP_MODE, true)
+                val last = prefs.getString(KEY_LAST_WEB_URL, "") ?: ""
+                if (last.isBlank() || last.contains("m.bilibili.com", true)) {
+                    editor.putString(KEY_LAST_WEB_URL, DEFAULT_WEB_HOME_URL)
+                }
+            }
+            if (ver < 6) {
+                // Keep only Bilibili PC web as default preset bookmark; remove Hongguo preset while preserving custom bookmarks
+                val current = getWebBookmarks().filterNot {
+                    it.id == "bm_hongguo" || it.url.contains("hongguoduanju.com", ignoreCase = true)
+                }
+                val finalList = if (current.any { it.id == "bm_bili" }) {
+                    current
+                } else {
+                    DEFAULT_WEB_BOOKMARKS + current
+                }
+                val arr = org.json.JSONArray()
+                finalList.forEach { b ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", b.id)
+                            put("title", b.title)
+                            put("url", b.url)
+                            put("tag", b.tag)
+                        }
+                    )
+                }
+                editor.putString(KEY_WEB_BOOKMARKS, arr.toString())
+                val last = prefs.getString(KEY_LAST_WEB_URL, "") ?: ""
+                if (last.contains("hongguoduanju.com", ignoreCase = true)) {
+                    editor.putString(KEY_LAST_WEB_URL, DEFAULT_WEB_HOME_URL)
+                }
+            }
             editor.putInt(KEY_DEFAULTS_VERSION, CURRENT_DEFAULTS_VERSION).apply()
         }
     }
@@ -202,6 +256,9 @@ class NasConfigStore(context: Context) {
                 val fmt = runCatching {
                     VideoInputFormat.valueOf(o.optString("fmt", VideoInputFormat.MONO_2D.name))
                 }.getOrDefault(VideoInputFormat.MONO_2D)
+                val proj = runCatching {
+                    VrProjectionMode.valueOf(o.optString("vr", VrProjectionMode.FLAT.name))
+                }.getOrDefault(VrProjectionMode.FLAT)
                 VideoBookmark(
                     positionMs = o.optLong("p", 0L).coerceAtLeast(0L),
                     durationMs = o.optLong("d", 0L).coerceAtLeast(0L),
@@ -212,6 +269,7 @@ class NasConfigStore(context: Context) {
                     subtitleDisabled = subOff,
                     inputFormat = fmt,
                     updatedAtSec = o.optLong("t", 0L),
+                    vrProjection = proj,
                 )
             }.getOrNull()
         }
@@ -232,6 +290,7 @@ class NasConfigStore(context: Context) {
                     put("st", bookmark.subtitleTrack)
                     put("so", when (bookmark.subtitleDisabled) { true -> 1; false -> 0; null -> -1 })
                     put("fmt", bookmark.inputFormat.name)
+                    put("vr", bookmark.vrProjection.name)
                     put("t", nowSec)
                 }
                 root.put(path, item)
@@ -254,6 +313,102 @@ class NasConfigStore(context: Context) {
         }
     }
 
+    var webDesktopMode: Boolean
+        get() = prefs.getBoolean(KEY_WEB_DESKTOP_MODE, true)
+        set(value) = prefs.edit().putBoolean(KEY_WEB_DESKTOP_MODE, value).apply()
+
+    var lastWebUrl: String
+        get() = prefs.getString(KEY_LAST_WEB_URL, DEFAULT_WEB_HOME_URL)?.trim().orEmpty()
+            .ifBlank { DEFAULT_WEB_HOME_URL }
+        set(value) = prefs.edit().putString(KEY_LAST_WEB_URL, value.trim()).apply()
+
+    fun getCloudMounts(): List<CloudMount> = runCatching {
+        val raw = prefs.getString(KEY_CLOUD_MOUNTS, "[]") ?: "[]"
+        val arr = org.json.JSONArray(raw)
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val type = runCatching {
+                    CloudMountType.valueOf(o.optString("type", CloudMountType.WEBDAV.name))
+                }.getOrDefault(CloudMountType.WEBDAV)
+                val id = o.optString("id", "").ifBlank { "mount_$i" }
+                val url = o.optString("url", "").trim()
+                if (url.isBlank()) continue
+                add(
+                    CloudMount(
+                        id = id,
+                        name = o.optString("name", "").ifBlank { url },
+                        type = type,
+                        url = url,
+                        username = o.optString("user", ""),
+                        password = o.optString("pass", ""),
+                        extraHeaders = o.optString("hdrs", ""),
+                        createdAtSec = o.optLong("t", 0L),
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun saveCloudMounts(mounts: List<CloudMount>) {
+        runCatching {
+            val arr = org.json.JSONArray()
+            mounts.forEach { m ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", m.id)
+                        put("name", m.name)
+                        put("type", m.type.name)
+                        put("url", m.url)
+                        put("user", m.username)
+                        put("pass", m.password)
+                        put("hdrs", m.extraHeaders)
+                        put("t", m.createdAtSec)
+                    }
+                )
+            }
+            prefs.edit().putString(KEY_CLOUD_MOUNTS, arr.toString()).apply()
+        }
+    }
+
+    fun getWebBookmarks(): List<WebBookmark> = runCatching {
+        val raw = prefs.getString(KEY_WEB_BOOKMARKS, null) ?: return DEFAULT_WEB_BOOKMARKS
+        val arr = org.json.JSONArray(raw)
+        val parsed = buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val url = o.optString("url", "").trim()
+                if (url.isBlank()) continue
+                add(
+                    WebBookmark(
+                        id = o.optString("id", "bm_$i"),
+                        title = o.optString("title", url),
+                        url = url,
+                        tag = o.optString("tag", ""),
+                    )
+                )
+            }
+        }
+        parsed
+    }.getOrDefault(DEFAULT_WEB_BOOKMARKS)
+
+    fun saveWebBookmarks(bookmarks: List<WebBookmark>) {
+        runCatching {
+            val arr = org.json.JSONArray()
+            bookmarks.forEach { b ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", b.id)
+                        put("title", b.title)
+                        put("url", b.url)
+                        put("tag", b.tag)
+                    }
+                )
+            }
+            prefs.edit().putString(KEY_WEB_BOOKMARKS, arr.toString()).apply()
+        }
+    }
+
     fun clearSession() {
         prefs.edit().remove(KEY_SESSION_TOKEN).apply()
     }
@@ -261,7 +416,7 @@ class NasConfigStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "homenas_pico_prefs"
         private const val KEY_DEFAULTS_VERSION = "defaults_version"
-        private const val CURRENT_DEFAULTS_VERSION = 3
+        private const val CURRENT_DEFAULTS_VERSION = 6
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_SESSION_TOKEN = "session_token"
         private const val KEY_LAST_PATH = "last_path"
@@ -296,7 +451,17 @@ class NasConfigStore(context: Context) {
         private const val KEY_MEDIA_FILTER = "browser_media_filter"
         private const val KEY_FOVEATED_SKY_ENABLED = "foveated_sky_enabled"
         private const val KEY_VIDEO_BOOKMARKS = "video_bookmarks_v1"
+        private const val KEY_CLOUD_MOUNTS = "cloud_mounts_v1"
+        private const val KEY_WEB_BOOKMARKS = "web_bookmarks_v1"
+        private const val KEY_WEB_DESKTOP_MODE = "web_desktop_mode"
+        private const val KEY_LAST_WEB_URL = "last_web_url"
         private const val MAX_VIDEO_BOOKMARKS = 120
+
+        const val DEFAULT_WEB_HOME_URL = "https://www.bilibili.com"
+
+        val DEFAULT_WEB_BOOKMARKS = listOf(
+            WebBookmark("bm_bili", "哔哩哔哩", "https://www.bilibili.com", "电脑版"),
+        )
 
         const val DEFAULT_STEREO_STRENGTH = 0.85f
         // -0.5 + 0.85 * 1.0 = +0.35 (places convergence slider at 85%)

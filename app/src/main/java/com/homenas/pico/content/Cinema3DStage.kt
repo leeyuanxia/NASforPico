@@ -170,6 +170,9 @@ fun Cinema3DStage() {
         convergence = NasAppStore.convergence,
         swapEyes = NasAppStore.swapEyes,
         videoInputFormat = NasAppStore.videoInputFormat,
+        vrProjectionMode = NasAppStore.vrProjectionMode,
+        vrYawOffsetDeg = NasAppStore.vrYawOffsetDeg,
+        vrPitchOffsetDeg = NasAppStore.vrPitchOffsetDeg,
         resetAngleNonce = NasAppStore.resetAngleNonce,
         decoderMode = NasAppStore.decoderMode,
         hdrMode = NasAppStore.hdrMode,
@@ -265,7 +268,12 @@ fun Cinema3DStage() {
                             )
                         },
                         extraTrailingActions = {
-                            val lying = NasAppStore.cinemaPreset == CinemaPreset.LIE_DOWN && NasAppStore.cinemaTiltDeg >= 24f
+                            val isVr = NasAppStore.vrProjectionMode.isVr
+                            val lying = if (isVr) {
+                                NasAppStore.vrPitchOffsetDeg >= 24f
+                            } else {
+                                NasAppStore.cinemaPreset == CinemaPreset.LIE_DOWN && NasAppStore.cinemaTiltDeg >= 24f
+                            }
                             NasTextPill(
                                 text = if (lying) "坐姿" else "躺看",
                                 selected = lying,
@@ -274,9 +282,13 @@ fun Cinema3DStage() {
                                 minWidth = 62.dp,
                                 fontSize = 13.5.sp,
                                 onClick = {
-                                    NasAppStore.applyCinemaPreset(
-                                        if (lying) CinemaPreset.THEATER else CinemaPreset.LIE_DOWN
-                                    )
+                                    if (isVr) {
+                                        NasAppStore.updateVrPitchOffset(if (lying) 0f else 45f)
+                                    } else {
+                                        NasAppStore.applyCinemaPreset(
+                                            if (lying) CinemaPreset.THEATER else CinemaPreset.LIE_DOWN
+                                        )
+                                    }
                                 },
                             )
                             NasTextPill(
@@ -350,7 +362,9 @@ private fun CinemaUnifiedHeader(
             if (isVideo && NasAppStore.activeSpatialAudioLabel.isNotBlank()) {
                 NasTechBadge(NasAppStore.activeSpatialAudioLabel, NasColors.accentLight)
             }
-            if (NasAppStore.cinemaEnvironment.isPhotoSky) {
+            if (NasAppStore.vrProjectionMode.isVr) {
+                NasTechBadge(NasAppStore.vrProjectionMode.label, NasColors.hdrGold, filled = true)
+            } else if (NasAppStore.cinemaEnvironment.isPhotoSky) {
                 val tierTag = NasAppStore.activeSkyTierLabel.ifBlank { "360°" }
                 val upgrading = tierTag.contains("加载") || tierTag.contains("→")
                 val badgeTint = when {

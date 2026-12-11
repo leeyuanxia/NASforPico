@@ -56,6 +56,8 @@ class StereoSurfacePipeline(
     private val outputWidth: Int = 3840,
     private val outputHeight: Int = 1080,
     private val isVideoMode: Boolean,
+    private val inputWidth: Int = 0,
+    private val inputHeight: Int = 0,
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
@@ -187,6 +189,7 @@ class StereoSurfacePipeline(
     @Volatile private var convergence: Float = 0.35f
     @Volatile private var swapEyes: Boolean = false
     @Volatile private var inputFormatId: Int = FORMAT_MONO_2D
+    @Volatile private var isVrProjection: Boolean = false
     @Volatile private var zoom: Float = 1f
     @Volatile private var panX: Float = 0f
     @Volatile private var panY: Float = 0f
@@ -217,6 +220,8 @@ class StereoSurfacePipeline(
         private set
     @Volatile var avgDrawMs: Float = 0f
         private set
+    @Volatile var totalFramesRendered: Long = 0L
+        private set
 
     private val quadBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(QUAD_VERTS.size * 4)
@@ -230,6 +235,7 @@ class StereoSurfacePipeline(
     private fun shouldUseMemcNow(): Boolean {
         return isVideoMode &&
             memcReady &&
+            !isVrProjection &&
             targetInterpFps >= 48 &&
             playbackActive &&
             nativeHighFpsStreak < 6 &&
@@ -353,6 +359,7 @@ class StereoSurfacePipeline(
     }
 
     private fun recordOutputFrame(startNs: Long, endNs: Long) {
+        totalFramesRendered++
         drawTimeAccumNs += (endNs - startNs).coerceAtLeast(0L)
         drawTimeSamples++
         if (outFpsLastNs == 0L) {
@@ -477,6 +484,7 @@ class StereoSurfacePipeline(
         convergence: Float,
         swapEyes: Boolean,
         inputFormat: VideoInputFormat = VideoInputFormat.MONO_2D,
+        isVrProjection: Boolean = false,
     ) {
         val styleChanged = this.styleId != style.id
         val newFmt = when (inputFormat) {
@@ -484,13 +492,14 @@ class StereoSurfacePipeline(
             VideoInputFormat.NATIVE_SBS -> FORMAT_NATIVE_SBS
             VideoInputFormat.NATIVE_TB -> FORMAT_NATIVE_TB
         }
-        val fmtChanged = this.inputFormatId != newFmt
+        val fmtChanged = this.inputFormatId != newFmt || this.isVrProjection != isVrProjection
         this.stereoEnabled = stereoEnabled
         this.styleId = style.id
         this.strength = strength.coerceIn(0f, 1f)
         this.convergence = convergence.coerceIn(-0.5f, 0.5f)
         this.swapEyes = swapEyes
         this.inputFormatId = newFmt
+        this.isVrProjection = isVrProjection
         if (styleChanged || fmtChanged) resetTemporalFlag.set(true)
         requestRedraw(recomputeCue = styleChanged || fmtChanged)
     }
@@ -625,6 +634,9 @@ class StereoSurfacePipeline(
 
         if (isVideoMode) {
             val st = SurfaceTexture(srcTextureId)
+            if (inputWidth > 0 && inputHeight > 0) {
+                st.setDefaultBufferSize(inputWidth, inputHeight)
+            }
             st.setOnFrameAvailableListener({
                 if (closed.get()) return@setOnFrameAvailableListener
                 if (framePending.compareAndSet(false, true)) {
@@ -1580,13 +1592,17 @@ class StereoSurfacePipeline(
 
                     if (uInputFormat == 1) {
                         float halfOffset = (uStereoEnabled < 0.5) ? 0.0 : (pickRightEye ? 0.5 : 0.0);
-                        gl_FragColor = sampleRaw(vec2(halfOffset + eyeUv.x * 0.5, eyeUv.y));
+                        highp float subU = halfOffset + clamp(eyeUv.x, 0.0008, 0.9992) * 0.5;
+                        highp float subV = clamp(eyeUv.y, 0.0008, 0.9992);
+                        gl_FragColor = sampleRaw(vec2(subU, subV));
                         return;
                     }
 
                     if (uInputFormat == 2) {
                         float yOffset = (uStereoEnabled < 0.5) ? 0.5 : (pickRightEye ? 0.0 : 0.5);
-                        gl_FragColor = sampleRaw(vec2(eyeUv.x, yOffset + eyeUv.y * 0.5));
+                        highp float subU = clamp(eyeUv.x, 0.0008, 0.9992);
+                        highp float subV = yOffset + clamp(eyeUv.y, 0.0008, 0.9992) * 0.5;
+                        gl_FragColor = sampleRaw(vec2(subU, subV));
                         return;
                     }
 

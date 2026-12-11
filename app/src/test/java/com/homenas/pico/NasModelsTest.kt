@@ -345,4 +345,226 @@ class NasModelsTest {
         val edgeCand = math.selectPatchSpec(edgeScreenU, 0.44f, hasFull16k = false, hasFront16k = true, hasFull8k = true)
         assertFalse(math.shouldUpdatePatch(front, edgeCand, edgeScreenU, 0.44f, movieDimmed = true))
     }
+
+    @Test
+    fun vrAndStereoHints_detect360_180_sbs_tb_andAspectHeuristics() {
+        val (p1, f1) = com.homenas.pico.data.detectVrAndStereoHints("Swiss_Alps_180_LR_5K.mp4")
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_180, p1)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.NATIVE_SBS, f1)
+
+        val (p2, f2) = com.homenas.pico.data.detectVrAndStereoHints("Space_Walk_360_OU_4K.mkv")
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_360, p2)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.NATIVE_TB, f2)
+
+        val (p3, f3) = com.homenas.pico.data.detectVrAndStereoHints("Avatar.2022.HSBS.左右3D.mkv")
+        assertEquals(com.homenas.pico.data.VrProjectionMode.FLAT, p3)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.NATIVE_SBS, f3)
+
+        val (p4, f4) = com.homenas.pico.data.detectVrAndStereoHints("Demo_VR180.mp4", width = 5760, height = 2880)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_180, p4)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.NATIVE_SBS, f4)
+
+        val (p5, f5) = com.homenas.pico.data.detectVrAndStereoHints("City_360.mp4", width = 4096, height = 4096)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_360, p5)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.NATIVE_TB, f5)
+
+        val (p6, f6) = com.homenas.pico.data.detectVrAndStereoHints("Normal_Cinema_4K_HDR.mkv", width = 3840, height = 2160)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.FLAT, p6)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.MONO_2D, f6)
+    }
+
+    @Test
+    fun cloudDriveRepository_parsesWebDavM3uAndHtmlDirectory() {
+        val repo = com.homenas.pico.data.CloudDriveRepository
+        val cloudPath = repo.buildCloudPath("m1", "Movies/VR 180")
+        assertEquals("cloud://m1/Movies/VR 180", cloudPath)
+        assertEquals("m1" to "/Movies/VR 180", repo.parseCloudPath(cloudPath))
+
+        val mount = com.homenas.pico.data.CloudMount(
+            id = "m1",
+            name = "测试网盘",
+            type = com.homenas.pico.data.CloudMountType.WEBDAV,
+            url = "https://dav.example.com/dav/",
+        )
+        val davXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/</D:href>
+                <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/VR%20Movies/</D:href>
+                <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/Glacier_VR180_SBS.mp4</D:href>
+                <D:propstat><D:prop><D:getcontentlength>1048576</D:getcontentlength><D:resourcetype/></D:prop></D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        val davEntries = repo.parseWebDavMultiStatus(davXml, mount, "https://dav.example.com/dav/", "/", emptyMap())
+        assertEquals(2, davEntries.size)
+        assertTrue(davEntries.any { it.isDir && it.name == "VR Movies" })
+        val vrFile = davEntries.first { !it.isDir }
+        assertEquals("Glacier_VR180_SBS.mp4", vrFile.name)
+        assertEquals(com.homenas.pico.data.EntryOrigin.CLOUD, vrFile.origin)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_180, vrFile.vrHintProjection)
+        assertEquals(com.homenas.pico.data.VideoInputFormat.NATIVE_SBS, vrFile.vrHintFormat)
+
+        val m3uPlaylist = """
+            #EXTM3U
+            #EXTINF:-1,演示 360 全景
+            https://cdn.example.com/demo_360.mp4
+            #EXTINF:-1,4K 风景
+            https://cdn.example.com/scenic.m3u8
+        """.trimIndent()
+        val m3uItems = repo.parseM3uPlaylist(m3uPlaylist, "https://cdn.example.com/list.m3u", mount, emptyMap())!!
+        assertEquals(2, m3uItems.size)
+        assertEquals("演示 360 全景", m3uItems[0].name)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_360, m3uItems[0].vrHintProjection)
+
+        val hlsManifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\nseg0.ts"
+        assertEquals(null, repo.parseM3uPlaylist(hlsManifest, "https://cdn.example.com/live.m3u8", mount, emptyMap()))
+
+        val htmlIdx = """<html><body><a href="../">Parent Directory</a><a href="VR/">VR/</a><a href="clip_3d_tb.mkv">clip_3d_tb.mkv</a></body></html>"""
+        val htmlEntries = repo.parseHtmlDirectoryListing(htmlIdx, "https://files.example.com/media/", mount, "/", emptyMap())
+        assertEquals(2, htmlEntries.size)
+        assertTrue(htmlEntries.any { it.isDir && it.name == "VR" })
+        assertTrue(htmlEntries.any { it.name == "clip_3d_tb.mkv" && it.vrHintFormat == com.homenas.pico.data.VideoInputFormat.NATIVE_TB })
+    }
+
+    @Test
+    fun webMediaSniffer_normalizesAddressAndClassifiesVideoAndImages() {
+        val s = com.homenas.pico.data.WebMediaSniffer
+        assertEquals("https://bilibili.com", s.normalizeAddressInput("bilibili.com"))
+        assertEquals("http://192.168.1.100:5244", s.normalizeAddressInput("http://192.168.1.100:5244"))
+        assertTrue(s.normalizeAddressInput("VR 180 雪山").startsWith("https://cn.bing.com/search?q="))
+
+        val hls = s.classifyNetworkUrl(
+            url = "https://stream.example.com/vr180/master.m3u8?token=abc",
+            pageUrl = "https://site.example.com/watch/1",
+            pageTitle = "VR180 3D 航拍",
+            requestHeaders = emptyMap(),
+            cookieHeader = "sid=1",
+            userAgent = s.DESKTOP_USER_AGENT,
+        )!!
+        assertEquals(FileKind.VIDEO, hls.kind)
+        assertEquals("HLS", hls.formatTag)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_180, hls.suggestedProjection)
+        assertEquals("https://site.example.com/watch/1", hls.headers["Referer"])
+        assertEquals("sid=1", hls.headers["Cookie"])
+
+        assertEquals(
+            null,
+            s.classifyNetworkUrl("https://site.example.com/app.js", "https://site.example.com", "Test", emptyMap(), null, s.DESKTOP_USER_AGENT),
+        )
+        assertEquals(
+            null,
+            s.classifyNetworkUrl("https://site.example.com/avatar_48x48.jpg", "https://site.example.com", "Test", emptyMap(), null, s.DESKTOP_USER_AGENT),
+        )
+        val photo = s.classifyNetworkUrl(
+            url = "https://images.example.com/alps_sunset_4k.jpg",
+            pageUrl = "https://site.example.com/gallery",
+            pageTitle = "Gallery",
+            requestHeaders = emptyMap(),
+            cookieHeader = null,
+            userAgent = s.DESKTOP_USER_AGENT,
+        )!!
+        assertEquals(FileKind.IMAGE, photo.kind)
+        assertEquals("JPG", photo.formatTag)
+
+        val dom = s.parseDomMediaJson(
+            json = """[{"type":"video","url":"https://cdn.example.com/a.mp4","title":"360测试","w":3840,"h":1920},{"type":"video","url":"blob:https://site.example.com/123","title":"MSE","w":1920,"h":1080}]""",
+            pageUrl = "https://site.example.com",
+            pageTitle = "Page",
+            cookieHeader = null,
+            userAgent = s.DESKTOP_USER_AGENT,
+        )
+        assertEquals(2, dom.size)
+        assertFalse(dom[0].isBlobOnly)
+        assertEquals(com.homenas.pico.data.VrProjectionMode.VR_360, dom[0].suggestedProjection)
+        assertTrue(dom[1].isBlobOnly)
+
+        // Desktop-only Bilibili preset & mobile->PC rewrite verification
+        assertEquals(1, NasConfigStore.DEFAULT_WEB_BOOKMARKS.size)
+        assertEquals("https://www.bilibili.com", NasConfigStore.DEFAULT_WEB_BOOKMARKS[0].url)
+        assertEquals(
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
+            s.rewriteMobileBilibiliToDesktop("https://m.bilibili.com/video/BV1xx411c7mD?p=1", desktopMode = true),
+        )
+        assertEquals(
+            "https://space.bilibili.com/12345",
+            s.rewriteMobileBilibiliToDesktop("https://m.bilibili.com/space/12345", desktopMode = true),
+        )
+        assertEquals(
+            null,
+            s.rewriteMobileBilibiliToDesktop("https://www.bilibili.com/video/BV1xx411c7mD", desktopMode = true),
+        )
+        assertTrue(s.isBilibiliDesktopPageHost("www.bilibili.com"))
+        assertTrue(s.isBilibiliDesktopPageHost("m.bilibili.com"))
+        assertFalse(s.isBilibiliDesktopPageHost("passport.bilibili.com"))
+        assertTrue(s.isHongguoHost("hongguoduanju.com"))
+        assertTrue(s.needsDesktopHtmlProxyHost("hongguoduanju.com"))
+        assertEquals(
+            "https://hongguoduanju.com/video/public/v1_7qXAvQfolzSVym5bNYFSk0vQb9E/360p.mp4",
+            s.extractHongguoPublicMp4Url("https://hongguoduanju.com/player/7691182205371960345/v1_7qXAvQfolzSVym5bNYFSk0vQb9E"),
+        )
+        assertEquals(
+            null,
+            s.classifyNetworkUrl(
+                url = "https://v3-hgweb.qznovelvod.com/abc/media-video-avc1/?mime_type=video_mp4",
+                pageUrl = "https://hongguoduanju.com/",
+                pageTitle = "红果短剧",
+                requestHeaders = emptyMap(),
+                cookieHeader = null,
+                userAgent = s.DESKTOP_USER_AGENT,
+            ),
+        )
+    }
+
+    @Test
+    fun webMediaSniffer_parsesBilibiliDashAndUrlIds() {
+        val s = com.homenas.pico.data.WebMediaSniffer
+        assertEquals("BV1kACLzBELm" to 1, s.extractBilibiliBvidAndPage("https://www.bilibili.com/video/BV1kACLzBELm/"))
+        assertEquals("BV1kACLzBELm" to 3, s.extractBilibiliBvidAndPage("https://www.bilibili.com/video/BV1kACLzBELm?p=3&vd_source=abc"))
+        assertEquals(123456L, s.extractBilibiliEpId("https://www.bilibili.com/bangumi/play/ep123456"))
+
+        val dashJson = """
+            {
+              "code": 0,
+              "data": {
+                "dash": {
+                  "video": [
+                    {"id": 80, "width": 1920, "height": 1080, "bandwidth": 3200000, "codecs": "av01.0.08M.08", "baseUrl": "https://upos-av1.bilivideo.com/av1.m4s"},
+                    {"id": 80, "width": 1920, "height": 1080, "bandwidth": 2800000, "codecs": "avc1.640032", "baseUrl": "https://xy112.mcdn.bilivideo.cn:8082/pcdn.m4s", "backupUrl": ["https://b-abc.edge.mountaintoys.cn:4483/pcdn2.m4s", "https://upos-sz-mirrorcoso1.bilivideo.com/h264_1080.m4s", "https://upos-sz-mirrorcos.bilivideo.com/h264_1080_b.m4s"]},
+                    {"id": 64, "width": 1280, "height": 720, "bandwidth": 1500000, "codecs": "avc1.640028", "baseUrl": "https://upos-sz.bilivideo.com/h264_720.m4s"}
+                  ],
+                  "audio": [
+                    {"id": 30216, "bandwidth": 64000, "codecs": "mp4a.40.2", "baseUrl": "https://upos-sz.bilivideo.com/audio_64.m4s"},
+                    {"id": 30280, "bandwidth": 192000, "codecs": "mp4a.40.2", "baseUrl": "https://xy101.mcdn.bilivideo.cn:8082/audio_pcdn.m4s", "backupUrl": ["https://b-abc.edge.mountaintoys.cn:4483/audio_edge.m4s", "https://upos-sz-mirrorcoso1.bilivideo.com/audio_192.m4s", "https://upos-sz-mirrorcos.bilivideo.com/audio_192_b.m4s"]}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = s.parseBilibiliPlayInfoJson(
+            json = dashJson,
+            pageUrl = "https://www.bilibili.com/video/BV1kACLzBELm/",
+            pageTitle = "演示视频_哔哩哔哩_bilibili",
+            cookieHeader = "SESSDATA=demo",
+        )!!
+        assertEquals("演示视频", parsed.title)
+        assertEquals("BILI 1080P", parsed.formatTag)
+        // Prefers H.264 1080P over AV1 AND skips BOTH mcdn & edge.mountaintoys PCDN nodes for official upos mirrors!
+        assertEquals("https://upos-sz-mirrorcoso1.bilivideo.com/h264_1080.m4s", parsed.url)
+        assertEquals("https://upos-sz-mirrorcos.bilivideo.com/h264_1080_b.m4s", parsed.fallbackUrl)
+        // Picks highest-bitrate mp4a audio on official upos mirror + official upos fallback!
+        assertEquals("https://upos-sz-mirrorcoso1.bilivideo.com/audio_192.m4s", parsed.audioStreamUrl)
+        assertEquals("https://upos-sz-mirrorcos.bilivideo.com/audio_192_b.m4s", parsed.fallbackAudioStreamUrl)
+        assertEquals("https://www.bilibili.com/video/BV1kACLzBELm/", parsed.headers["Referer"])
+        assertEquals("SESSDATA=demo", parsed.headers["Cookie"])
+        assertFalse(parsed.isBlobOnly)
+    }
 }
