@@ -260,6 +260,14 @@ object WebLiveSession {
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     isLoadingPage = true
+                    if (hasCustomFullscreen) {
+                        val old = customFullscreenView
+                        customFullscreenView = null
+                        customFullscreenCallback = null
+                        hasCustomFullscreen = false
+                        (old?.parent as? ViewGroup)?.removeView(old)
+                        syncViewsInto2DHost()
+                    }
                     canGoBack = view?.canGoBack() == true
                     canGoForward = view?.canGoForward() == true
                     if (!url.isNullOrBlank()) {
@@ -512,6 +520,7 @@ object WebLiveSession {
     }
 
     fun loadUrl(raw: String) {
+        if (hasCustomFullscreen) exitCustomFullscreen()
         val norm = WebMediaSniffer.normalizeAddressInput(raw)
         val target = WebMediaSniffer.rewriteMobileBilibiliToDesktop(norm, NasAppStore.webDesktopMode) ?: norm
         currentUrl = target

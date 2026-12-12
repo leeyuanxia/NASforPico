@@ -6,7 +6,7 @@ import android.widget.FrameLayout
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -109,27 +108,22 @@ fun WebBrowserView() {
     val localView = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val focusSink = remember { FocusRequester() }
+    val addressFocusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     var addressInput by remember { mutableStateOf(WebLiveSession.currentUrl) }
+    var isEditingAddress by remember { mutableStateOf(false) }
     var showInlineStereoTune by remember { mutableStateOf(false) }
     var mediaTab by remember { mutableStateOf(FileKind.IMAGE) }
 
     val inline3DEntry = NasAppStore.webInline3DEntry
     val resolving3D = NasAppStore.webResolving3D
-    val addressCanFocus = inline3DEntry == null &&
-        !resolving3D &&
-        !WebLiveSession.hasCustomFullscreen &&
-        NasAppStore.activeMedia == null &&
-        !NasAppStore.showWebBookmarkModal &&
-        !NasAppStore.showCloudMountModal
     val inlinePlayback = remember(inline3DEntry?.path, inline3DEntry?.streamUrl) { SpatialPlaybackHandle() }
 
     val videos = NasAppStore.sniffedWebMedia.filter { it.kind == FileKind.VIDEO && !it.isBlobOnly }
     val images = NasAppStore.sniffedWebMedia.filter { it.kind == FileKind.IMAGE }
 
     fun dismissKeyboardAndFocus() {
-        runCatching { focusSink.requestFocus() }
+        isEditingAddress = false
         runCatching { focusManager.clearFocus(force = true) }
         runCatching { keyboardController?.hide() }
         WebLiveSession.clearFocusAndHideIme(localView)
@@ -190,9 +184,9 @@ fun WebBrowserView() {
         }
     }
 
-    // Keep address bar synced when user clicks links inside the webpage
+    // Keep address bar synced when user clicks links inside the webpage (don't overwrite while typing!)
     LaunchedEffect(WebLiveSession.currentUrl) {
-        if (WebLiveSession.currentUrl.isNotBlank()) {
+        if (!isEditingAddress && WebLiveSession.currentUrl.isNotBlank()) {
             addressInput = WebLiveSession.currentUrl
         }
     }
@@ -233,9 +227,6 @@ fun WebBrowserView() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        // Non-IME focus sink placed ahead of the URL TextField so detached AndroidView focus never wakes keyboard
-        Box(Modifier.size(0.dp).focusRequester(focusSink).focusable())
-
         // 1. Top Address & One-Tap In-Page Real-Time 2D->3D Bar
         Row(
             modifier = Modifier
@@ -283,40 +274,105 @@ fun WebBrowserView() {
                 fontSize = 13.sp,
             )
 
-            TextField(
-                value = addressInput,
-                onValueChange = { addressInput = it },
-                enabled = addressCanFocus,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusProperties { canFocus = addressCanFocus },
-                placeholder = { Text("输入网址或搜索，点开视频即可实时 2D→3D...", color = NasColors.muted, fontSize = 14.sp) },
-                singleLine = true,
-                cornerRadius = 14.dp,
-                colors = nasTextFieldColors(),
-                textStyle = TextStyle(color = NasColors.text, fontSize = 14.sp),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Go,
-                ),
-                keyboardActions = KeyboardActions(onGo = {
-                    dismissKeyboardAndFocus()
-                    if (inline3DEntry != null) closeInline3DAndSync()
-                    WebLiveSession.loadUrl(addressInput)
-                }),
-            )
-
-            NasTextPill(
-                text = "前往",
-                onClick = {
-                    dismissKeyboardAndFocus()
-                    if (inline3DEntry != null) closeInline3DAndSync()
-                    WebLiveSession.loadUrl(addressInput)
-                },
-                height = 46.dp,
-                minWidth = 56.dp,
-                fontSize = 13.5.sp,
-            )
+            // Click-to-Edit Address Bar:
+            // - Resting state is a clean clickable glass pill (NO TextField in tree -> 100% impossible for
+            //   3D/fullscreen transitions to steal focus or pop up IME, and ALWAYS clickable!).
+            // - Tapping activates a focused TextField with 1-tap Clear (✕), Go (前往), and Cancel (取消).
+            if (isEditingAddress) {
+                LaunchedEffect(Unit) {
+                    runCatching { addressFocusRequester.requestFocus() }
+                    runCatching { keyboardController?.show() }
+                }
+                TextField(
+                    value = addressInput,
+                    onValueChange = { addressInput = it },
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(addressFocusRequester),
+                    placeholder = { Text("输入网址或搜索内容...", color = NasColors.muted, fontSize = 14.sp) },
+                    singleLine = true,
+                    cornerRadius = 14.dp,
+                    colors = nasTextFieldColors(),
+                    textStyle = TextStyle(color = NasColors.text, fontSize = 14.sp),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go,
+                    ),
+                    keyboardActions = KeyboardActions(onGo = {
+                        val target = addressInput
+                        dismissKeyboardAndFocus()
+                        if (inline3DEntry != null) closeInline3DAndSync()
+                        WebLiveSession.loadUrl(target)
+                    }),
+                )
+                if (addressInput.isNotEmpty()) {
+                    NasTextPill(
+                        text = "清空",
+                        onClick = { addressInput = "" },
+                        height = 46.dp,
+                        minWidth = 52.dp,
+                        fontSize = 12.5.sp,
+                    )
+                }
+                NasTextPill(
+                    text = "前往",
+                    selected = true,
+                    accent = NasColors.accentLight,
+                    onClick = {
+                        val target = addressInput
+                        dismissKeyboardAndFocus()
+                        if (inline3DEntry != null) closeInline3DAndSync()
+                        WebLiveSession.loadUrl(target)
+                    },
+                    height = 46.dp,
+                    minWidth = 56.dp,
+                    fontSize = 13.5.sp,
+                )
+                NasTextPill(
+                    text = "取消",
+                    onClick = {
+                        addressInput = WebLiveSession.currentUrl
+                        dismissKeyboardAndFocus()
+                    },
+                    height = 46.dp,
+                    minWidth = 52.dp,
+                    fontSize = 12.5.sp,
+                )
+            } else {
+                val pillShape = RoundedCornerShape(14.dp)
+                val displayUrl = WebLiveSession.currentUrl.ifBlank { addressInput }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                        .clip(pillShape)
+                        .background(Color(0x1CFFFFFF), pillShape)
+                        .border(1.dp, Color(0x30FFFFFF), pillShape)
+                        .spatialHoverEffect(style = SpatialHoverStyle.Highlight)
+                        .clickable {
+                            addressInput = displayUrl
+                            isEditingAddress = true
+                        }
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = displayUrl.ifBlank { "点击输入网址或搜索，点开视频即可实时 2D→3D..." },
+                        color = if (displayUrl.isNotBlank()) NasColors.text else NasColors.muted,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "编辑",
+                        color = NasColors.accentLight,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
 
             // 1-tap bookmark toggle for current webpage
             val isCurrentBookmarked = NasAppStore.isUrlBookmarked(WebLiveSession.currentUrl)
