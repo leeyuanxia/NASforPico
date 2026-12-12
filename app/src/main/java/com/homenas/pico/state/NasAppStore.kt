@@ -172,6 +172,7 @@ object NasAppStore {
     var stereoStrength by mutableFloatStateOf(NasConfigStore.DEFAULT_STEREO_STRENGTH)
     var convergence by mutableFloatStateOf(NasConfigStore.DEFAULT_CONVERGENCE)
     var swapEyes by mutableStateOf(false)
+    var stereoSoftEdge by mutableStateOf(true)
     var videoInputFormat by mutableStateOf(VideoInputFormat.MONO_2D)
     var vrProjectionMode by mutableStateOf(VrProjectionMode.FLAT)
     var vrYawOffsetDeg by mutableFloatStateOf(0f)
@@ -251,6 +252,7 @@ object NasAppStore {
         convergence = config.convergence
         stereoStyle = config.stereoStyle
         swapEyes = config.swapEyes
+        stereoSoftEdge = config.stereoSoftEdge
         display3DMode = config.display3DMode
         viewMode = config.viewMode
         sortField = config.sortField
@@ -1568,11 +1570,18 @@ object NasAppStore {
         updateConvergence(NasConfigStore.DEFAULT_CONVERGENCE)
         swapEyes = false
         config.swapEyes = false
+        stereoSoftEdge = true
+        config.stereoSoftEdge = true
     }
 
     fun toggleSwapEyes() {
         swapEyes = !swapEyes
         config.swapEyes = swapEyes
+    }
+
+    fun toggleStereoSoftEdge() {
+        stereoSoftEdge = !stereoSoftEdge
+        config.stereoSoftEdge = stereoSoftEdge
     }
 
     fun updateRoomDimming(value: Float) {

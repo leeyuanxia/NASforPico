@@ -163,7 +163,7 @@ object DepthProcessor {
         val rowDepth = FloatArray(eyeW)
         val invW = 1f / max(1, eyeW - 1)
         val invH = 1f / max(1, eyeH - 1)
-        val safeMargin = maxShiftPx * 0.55f
+        val safeMargin = maxShiftPx * 0.18f
         val maxX = (eyeW - 1).toFloat()
 
         for (y in 0 until eyeH) {
@@ -186,9 +186,13 @@ object DepthProcessor {
             val srcRow = y * eyeW
             val outRow = y * outW
             for (x in 0 until eyeW) {
-                val base = safeMargin + (x * invW) * (maxX - safeMargin * 2f).coerceAtLeast(1f)
-                val sxL = traceBackward(base, -eyeFlip, rowDepth, eyeW, maxShiftPx, zeroPlane)
-                val sxR = traceBackward(base, +eyeFlip, rowDepth, eyeW, maxShiftPx, zeroPlane)
+                val u = x * invW
+                val edgeDist = min(u, 1f - u)
+                val t = ((edgeDist - 0.004f) / 0.111f).coerceIn(0f, 1f)
+                val taper = t * t * (3f - 2f * t)
+                val base = safeMargin + u * (maxX - safeMargin * 2f).coerceAtLeast(1f)
+                val sxL = traceBackward(base, -eyeFlip * taper, rowDepth, eyeW, maxShiftPx, zeroPlane)
+                val sxR = traceBackward(base, +eyeFlip * taper, rowDepth, eyeW, maxShiftPx, zeroPlane)
                 outPixels[outRow + x] = sampleRowLinear(srcPixels, srcRow, eyeW, sxL)
                 outPixels[outRow + eyeW + x] = sampleRowLinear(srcPixels, srcRow, eyeW, sxR)
             }

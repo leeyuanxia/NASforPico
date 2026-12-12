@@ -810,16 +810,26 @@ private fun WebInline3DControlBar(
                         fontSize = 12.5.sp,
                         activeTint = NasColors.accent,
                     )
-                    NasSegmentedBar(
-                        options = StereoStyle.entries,
-                        selected = NasAppStore.stereoStyle,
-                        labelOf = { it.label },
-                        onSelect = { NasAppStore.updateStereoStyle(it) },
-                        height = 38.dp,
-                        itemMinWidth = 76.dp,
-                        fontSize = 12.5.sp,
-                        activeTint = NasColors.stereo,
-                    )
+                    if (NasAppStore.videoInputFormat == VideoInputFormat.MONO_2D) {
+                        NasSegmentedBar(
+                            options = StereoStyle.entries,
+                            selected = NasAppStore.stereoStyle,
+                            labelOf = { it.label },
+                            onSelect = { NasAppStore.updateStereoStyle(it) },
+                            height = 38.dp,
+                            itemMinWidth = 76.dp,
+                            fontSize = 12.5.sp,
+                            activeTint = NasColors.stereo,
+                        )
+                        NasTextPill(
+                            text = if (NasAppStore.stereoSoftEdge) "柔边护眼" else "锐利边框",
+                            selected = NasAppStore.stereoSoftEdge,
+                            accent = NasColors.accentLight,
+                            onClick = { NasAppStore.toggleStereoSoftEdge() },
+                            height = 38.dp,
+                            fontSize = 12.5.sp,
+                        )
+                    }
                     NasTextPill(
                         text = if (NasAppStore.swapEyes) "L/R 已反转" else "L/R 正常",
                         selected = NasAppStore.swapEyes,

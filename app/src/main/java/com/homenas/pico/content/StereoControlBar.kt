@@ -685,6 +685,16 @@ private fun StereoInspectorDrawer(isVideo: Boolean, showResetAngle: Boolean) {
                     fontSize = 13.sp,
                     activeTint = NasColors.stereo,
                 )
+                if (!NasAppStore.vrProjectionMode.isVr) {
+                    NasTextPill(
+                        text = if (NasAppStore.stereoSoftEdge) "柔边护眼" else "锐利边框",
+                        selected = NasAppStore.stereoSoftEdge,
+                        accent = NasColors.accentLight,
+                        onClick = { NasAppStore.toggleStereoSoftEdge() },
+                        height = 42.dp,
+                        fontSize = 13.sp,
+                    )
+                }
                 NasTextPill(
                     text = "重置 85%",
                     onClick = { NasAppStore.resetStereoDefaults() },

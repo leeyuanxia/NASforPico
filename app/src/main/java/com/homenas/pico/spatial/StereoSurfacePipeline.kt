@@ -152,6 +152,7 @@ class StereoSurfacePipeline(
     private var odSwapEyesLoc = -1
     private var odInputFormatLoc = -1
     private var odUseFboLoc = -1
+    private var odSoftEdgeLoc = -1
     private var odZoomLoc = -1
     private var odPanLoc = -1
     private var odHdrModeLoc = -1
@@ -172,6 +173,7 @@ class StereoSurfacePipeline(
     private var omSwapEyesLoc = -1
     private var omInputFormatLoc = -1
     private var omUseFboLoc = -1
+    private var omSoftEdgeLoc = -1
 
     private var inputSurfaceTexture: SurfaceTexture? = null
     var videoInputSurface: Surface? = null
@@ -190,6 +192,7 @@ class StereoSurfacePipeline(
     @Volatile private var swapEyes: Boolean = false
     @Volatile private var inputFormatId: Int = FORMAT_MONO_2D
     @Volatile private var isVrProjection: Boolean = false
+    @Volatile private var softEdgeEnabled: Boolean = true
     @Volatile private var zoom: Float = 1f
     @Volatile private var panX: Float = 0f
     @Volatile private var panY: Float = 0f
@@ -485,6 +488,7 @@ class StereoSurfacePipeline(
         swapEyes: Boolean,
         inputFormat: VideoInputFormat = VideoInputFormat.MONO_2D,
         isVrProjection: Boolean = false,
+        softEdgeEnabled: Boolean = true,
     ) {
         val styleChanged = this.styleId != style.id
         val newFmt = when (inputFormat) {
@@ -500,6 +504,7 @@ class StereoSurfacePipeline(
         this.swapEyes = swapEyes
         this.inputFormatId = newFmt
         this.isVrProjection = isVrProjection
+        this.softEdgeEnabled = softEdgeEnabled
         if (styleChanged || fmtChanged) resetTemporalFlag.set(true)
         requestRedraw(recomputeCue = styleChanged || fmtChanged)
     }
@@ -604,6 +609,7 @@ class StereoSurfacePipeline(
         odSwapEyesLoc = GLES20.glGetUniformLocation(outDirectProg, "uSwapEyes")
         odInputFormatLoc = GLES20.glGetUniformLocation(outDirectProg, "uInputFormat")
         odUseFboLoc = GLES20.glGetUniformLocation(outDirectProg, "uUseFbo")
+        odSoftEdgeLoc = GLES20.glGetUniformLocation(outDirectProg, "uSoftEdge")
         odZoomLoc = GLES20.glGetUniformLocation(outDirectProg, "uZoom")
         odPanLoc = GLES20.glGetUniformLocation(outDirectProg, "uPan")
         odHdrModeLoc = GLES20.glGetUniformLocation(outDirectProg, "uHdrMode")
@@ -751,6 +757,7 @@ class StereoSurfacePipeline(
         omSwapEyesLoc = GLES20.glGetUniformLocation(outMemcProg, "uSwapEyes")
         omInputFormatLoc = GLES20.glGetUniformLocation(outMemcProg, "uInputFormat")
         omUseFboLoc = GLES20.glGetUniformLocation(outMemcProg, "uUseFbo")
+        omSoftEdgeLoc = GLES20.glGetUniformLocation(outMemcProg, "uSoftEdge")
 
         val eyeW = (outputWidth / 2).coerceIn(1280, 1920)
         val eyeH = outputHeight.coerceIn(720, 1080)
@@ -934,6 +941,7 @@ class StereoSurfacePipeline(
         GLES20.glUniform1f(omSwapEyesLoc, if (swapEyes) -1f else 1f)
         GLES20.glUniform1i(omInputFormatLoc, inputFormatId)
         GLES20.glUniform1f(omUseFboLoc, if (needCue) 1f else 0f)
+        GLES20.glUniform1f(omSoftEdgeLoc, if (softEdgeEnabled && !isVrProjection) 1f else 0f)
 
         drawQuad(omPosLoc, omUvLoc)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
@@ -992,6 +1000,7 @@ class StereoSurfacePipeline(
         GLES20.glUniform1f(odSwapEyesLoc, if (swapEyes) -1f else 1f)
         GLES20.glUniform1i(odInputFormatLoc, curInputFmt)
         GLES20.glUniform1f(odUseFboLoc, if (needCueFbo) 1f else 0f)
+        GLES20.glUniform1f(odSoftEdgeLoc, if (softEdgeEnabled && !isVrProjection) 1f else 0f)
         GLES20.glUniform1f(odZoomLoc, zoom)
         GLES20.glUniform2f(odPanLoc, panX, panY)
         GLES20.glUniform1i(odHdrModeLoc, if (isVideoMode) hdrModeId else HDR_MODE_SDR)
@@ -1462,6 +1471,7 @@ class StereoSurfacePipeline(
             uniform float uSwapEyes;
             uniform int uInputFormat;
             uniform float uUseFbo;
+            uniform float uSoftEdge;
 
             float readSmoothCue(highp vec2 uv) {
                 if (uUseFbo > 0.5) {
@@ -1471,6 +1481,15 @@ class StereoSurfacePipeline(
                 vec2 c = (uv - vec2(0.5, 0.48)) * vec2(1.70, 1.50);
                 float radial = clamp(1.0 - dot(c, c) * 0.36, 0.0, 1.0);
                 return clamp(0.55 * down + 0.45 * radial, 0.0, 1.0);
+            }
+
+            vec3 fetchMemcAt(highp vec2 uvPrev, highp vec2 uvCurr, float w) {
+                highp vec2 cUv = clamp(uvCurr, vec2(0.0005), vec2(0.9995));
+                if (w >= 0.999) {
+                    return texture2D(uCurrTex, cUv).rgb;
+                }
+                highp vec2 pUv = clamp(uvPrev, vec2(0.0005), vec2(0.9995));
+                return mix(texture2D(uPrevTex, pUv).rgb, texture2D(uCurrTex, cUv).rgb, w);
             }
 
             vec4 sampleInterpolated(highp vec2 uv) {
@@ -1501,6 +1520,75 @@ class StereoSurfacePipeline(
                 return vec4(mix(cPrev, cCurr, w), 1.0);
             }
 
+            vec3 sampleComfortMemc(highp vec2 sampUv, highp vec2 eyeUv, float stretchSoft) {
+                if (uSoftEdge < 0.5) {
+                    return sampleInterpolated(sampUv).rgb;
+                }
+                float edgeDistX = min(eyeUv.x, 1.0 - eyeUv.x);
+                float edgeDistY = min(eyeUv.y, 1.0 - eyeUv.y);
+                float sScale = clamp(uStrength * 1.15, 0.35, 1.0);
+
+                // Vision-Pro-style optical soft-edge defocus:
+                // Left/Right outer 8.5% eliminates stereo window rivalry; Top/Bottom ultra-slim 2.8% preserves subtitles.
+                float rimBlurX = (1.0 - smoothstep(0.006, 0.085, edgeDistX)) * sScale;
+                float rimBlurY = (1.0 - smoothstep(0.004, 0.028, edgeDistY)) * 0.65 * sScale;
+                float rimBlur = max(rimBlurX, rimBlurY);
+                float blurAmt = max(rimBlur, stretchSoft);
+
+                // Resolve optical flow & blend weight ONCE for this pixel
+                highp vec2 uvPrev = sampUv;
+                highp vec2 uvCurr = sampUv;
+                float w = 1.0;
+                vec3 c0;
+                if (uAlpha >= 0.992) {
+                    c0 = texture2D(uCurrTex, clamp(sampUv, vec2(0.0005), vec2(0.9995))).rgb;
+                } else {
+                    vec3 fData = texture2D(uFlowTex, clamp(sampUv, vec2(0.008), vec2(0.992))).rgb;
+                    float conf = fData.b;
+                    if (conf < 0.08) {
+                        c0 = texture2D(uCurrTex, clamp(sampUv, vec2(0.0005), vec2(0.9995))).rgb;
+                    } else {
+                        vec2 maxFlow = vec2(0.036, 0.056);
+                        vec2 flow = (fData.rg * 2.0 - 1.0) * maxFlow * conf;
+                        uvPrev = sampUv - flow * uAlpha;
+                        uvCurr = sampUv + flow * (1.0 - uAlpha);
+                        vec3 cPrev = texture2D(uPrevTex, clamp(uvPrev, vec2(0.0005), vec2(0.9995))).rgb;
+                        vec3 cCurr = texture2D(uCurrTex, clamp(uvCurr, vec2(0.0005), vec2(0.9995))).rgb;
+                        vec3 diff = abs(cPrev - cCurr);
+                        float err = max(diff.r, max(diff.g, diff.b));
+                        float badMatch = smoothstep(0.14, 0.34, err);
+                        w = mix(uAlpha, step(0.5, uAlpha), badMatch * 0.85);
+                        c0 = mix(cPrev, cCurr, w);
+                    }
+                }
+
+                vec3 rgb = c0;
+                if (blurAmt > 0.006) {
+                    float rx = max(rimBlur * 0.0052, stretchSoft * 0.0032);
+                    float ry = max(rimBlur * 0.0085, stretchSoft * 0.0014);
+                    vec2 iX = vec2(rx * 0.48, 0.0);
+                    vec2 iY = vec2(0.0, ry * 0.48);
+                    vec2 oA = vec2(rx * 0.85,  ry * 0.85);
+                    vec2 oB = vec2(rx * 0.85, -ry * 0.85);
+                    vec3 blurred = c0 * 0.20;
+                    blurred += fetchMemcAt(uvPrev + iX, uvCurr + iX, w) * 0.12;
+                    blurred += fetchMemcAt(uvPrev - iX, uvCurr - iX, w) * 0.12;
+                    blurred += fetchMemcAt(uvPrev + iY, uvCurr + iY, w) * 0.12;
+                    blurred += fetchMemcAt(uvPrev - iY, uvCurr - iY, w) * 0.12;
+                    blurred += fetchMemcAt(uvPrev + oA, uvCurr + oA, w) * 0.08;
+                    blurred += fetchMemcAt(uvPrev - oA, uvCurr - oA, w) * 0.08;
+                    blurred += fetchMemcAt(uvPrev + oB, uvCurr + oB, w) * 0.08;
+                    blurred += fetchMemcAt(uvPrev - oB, uvCurr - oB, w) * 0.08;
+                    rgb = mix(c0, blurred, smoothstep(0.0, 0.65, blurAmt));
+                }
+
+                // Soft feathered cinema vignette (outer 5.2% L/R, ultra-slim 2.4% T/B keeps subtitles 100% bright)
+                float vigX = smoothstep(0.0, 0.052, edgeDistX);
+                float vigY = smoothstep(0.0, 0.024, edgeDistY);
+                float vig = mix(1.0, vigX * vigY, sScale);
+                return rgb * vig;
+            }
+
             void main() {
                 bool isRight = vUv.x >= 0.5;
                 highp vec2 eyeUv = vec2(fract(vUv.x * 2.0), vUv.y);
@@ -1512,25 +1600,36 @@ class StereoSurfacePipeline(
 
                 float eyeSign = (isRight ? 1.0 : -1.0) * uSwapEyes;
                 float maxShift = 0.032 * uStrength;
+                float edgeDistX = min(eyeUv.x, 1.0 - eyeUv.x);
+                float taper = mix(1.0, smoothstep(0.004, 0.115, edgeDistX), uSoftEdge);
 
                 if (uStyle == 2) {
                     float shift = clamp(maxShift * (0.45 + uConvergence), -0.040, 0.040);
-                    float margin = abs(shift);
+                    float margin = abs(shift) * mix(1.0, 0.20, uSoftEdge);
                     highp vec2 baseUv = vec2(mix(margin, 1.0 - margin, eyeUv.x), eyeUv.y);
-                    gl_FragColor = sampleInterpolated(vec2(baseUv.x + eyeSign * shift, baseUv.y));
+                    highp float sx = clamp(baseUv.x + eyeSign * shift * taper, 0.0005, 0.9995);
+                    gl_FragColor = vec4(sampleComfortMemc(vec2(sx, baseUv.y), eyeUv, 0.0), 1.0);
                     return;
                 }
 
-                float margin = maxShift * 0.62;
+                float margin = maxShift * mix(0.62, 0.18, uSoftEdge);
                 highp vec2 baseUv = vec2(mix(margin, 1.0 - margin, eyeUv.x), eyeUv.y);
                 float zeroPlane = clamp(0.50 - uConvergence * 0.65, 0.10, 0.90);
 
                 float d = readSmoothCue(baseUv);
-                highp float sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign, 0.0005, 0.9995);
+                highp float sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign * taper, 0.0005, 0.9995);
                 d = readSmoothCue(vec2(sx, baseUv.y));
-                sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign, 0.0005, 0.9995);
+                sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign * taper, 0.0005, 0.9995);
 
-                gl_FragColor = sampleInterpolated(vec2(sx, baseUv.y));
+                float stretchSoft = 0.0;
+                if (uSoftEdge > 0.5) {
+                    float dL = readSmoothCue(vec2(max(0.004, baseUv.x - 0.015), baseUv.y));
+                    float dR = readSmoothCue(vec2(min(0.996, baseUv.x + 0.015), baseUv.y));
+                    float stretch = max(0.0, -(dR - dL) * eyeSign) * uStrength;
+                    stretchSoft = smoothstep(0.055, 0.22, stretch) * 0.45;
+                }
+
+                gl_FragColor = vec4(sampleComfortMemc(vec2(sx, baseUv.y), eyeUv, stretchSoft), 1.0);
             }
         """
 
@@ -1554,25 +1653,77 @@ class StereoSurfacePipeline(
                 uniform float uSwapEyes;
                 uniform int uInputFormat;
                 uniform float uUseFbo;
+                uniform float uSoftEdge;
                 uniform float uZoom;
                 uniform vec2 uPan;
                 uniform int uHdrMode;
                 uniform int uSrcTransfer;
                 $HDR_COLOR_GLSL
 
-                vec4 sampleRaw(highp vec2 uv) {
+                vec3 sampleRawRgb(highp vec2 uv) {
                     highp vec2 c = clamp(uv, vec2(0.0005), vec2(0.9995));
                     highp vec2 t = (uTexMatrix * vec4(c, 0.0, 1.0)).xy;
-                    vec3 rgb = texture2D(uTex, t).rgb;
-                    return vec4(applyCinemaHdr(rgb, uHdrMode, uSrcTransfer), 1.0);
+                    return texture2D(uTex, t).rgb;
+                }
+
+                vec4 sampleRaw(highp vec2 uv) {
+                    return vec4(applyCinemaHdr(sampleRawRgb(uv), uHdrMode, uSrcTransfer), 1.0);
+                }
+
+                vec3 sampleZoomedRaw(highp vec2 uv) {
+                    float z = max(1.0, uZoom);
+                    if (z <= 1.001) return sampleRawRgb(uv);
+                    float maxP = max(0.0, 0.5 - 0.5 / z);
+                    highp vec2 center = vec2(0.5) + clamp(uPan, vec2(-maxP), vec2(maxP));
+                    return sampleRawRgb((uv - vec2(0.5)) / z + center);
                 }
 
                 vec4 sampleZoomed(highp vec2 uv) {
-                    float z = max(1.0, uZoom);
-                    if (z <= 1.001) return sampleRaw(uv);
-                    float maxP = max(0.0, 0.5 - 0.5 / z);
-                    highp vec2 center = vec2(0.5) + clamp(uPan, vec2(-maxP), vec2(maxP));
-                    return sampleRaw((uv - vec2(0.5)) / z + center);
+                    return vec4(applyCinemaHdr(sampleZoomedRaw(uv), uHdrMode, uSrcTransfer), 1.0);
+                }
+
+                vec3 sampleComfortDirect(highp vec2 sampUv, highp vec2 eyeUv, float stretchSoft) {
+                    if (uSoftEdge < 0.5) {
+                        return applyCinemaHdr(sampleZoomedRaw(sampUv), uHdrMode, uSrcTransfer);
+                    }
+                    float edgeDistX = min(eyeUv.x, 1.0 - eyeUv.x);
+                    float edgeDistY = min(eyeUv.y, 1.0 - eyeUv.y);
+                    float sScale = clamp(uStrength * 1.15, 0.35, 1.0);
+
+                    // Vision-Pro-style optical soft-edge defocus:
+                    // Left/Right outer 8.5% eliminates stereo window rivalry; Top/Bottom ultra-slim 2.8% preserves subtitles.
+                    float rimBlurX = (1.0 - smoothstep(0.006, 0.085, edgeDistX)) * sScale;
+                    float rimBlurY = (1.0 - smoothstep(0.004, 0.028, edgeDistY)) * 0.65 * sScale;
+                    float rimBlur = max(rimBlurX, rimBlurY);
+                    float blurAmt = max(rimBlur, stretchSoft);
+
+                    vec3 c0 = sampleZoomedRaw(sampUv);
+                    vec3 rgb = c0;
+                    if (blurAmt > 0.006) {
+                        float rx = max(rimBlur * 0.0052, stretchSoft * 0.0032);
+                        float ry = max(rimBlur * 0.0085, stretchSoft * 0.0014);
+                        vec2 iX = vec2(rx * 0.48, 0.0);
+                        vec2 iY = vec2(0.0, ry * 0.48);
+                        vec2 oA = vec2(rx * 0.85,  ry * 0.85);
+                        vec2 oB = vec2(rx * 0.85, -ry * 0.85);
+                        vec3 blurred = c0 * 0.20;
+                        blurred += sampleZoomedRaw(sampUv + iX) * 0.12;
+                        blurred += sampleZoomedRaw(sampUv - iX) * 0.12;
+                        blurred += sampleZoomedRaw(sampUv + iY) * 0.12;
+                        blurred += sampleZoomedRaw(sampUv - iY) * 0.12;
+                        blurred += sampleZoomedRaw(sampUv + oA) * 0.08;
+                        blurred += sampleZoomedRaw(sampUv - oA) * 0.08;
+                        blurred += sampleZoomedRaw(sampUv + oB) * 0.08;
+                        blurred += sampleZoomedRaw(sampUv - oB) * 0.08;
+                        rgb = mix(c0, blurred, smoothstep(0.0, 0.65, blurAmt));
+                    }
+
+                    vec3 outCol = applyCinemaHdr(rgb, uHdrMode, uSrcTransfer);
+                    // Soft feathered cinema vignette (outer 5.2% L/R, ultra-slim 2.4% T/B keeps subtitles 100% bright)
+                    float vigX = smoothstep(0.0, 0.052, edgeDistX);
+                    float vigY = smoothstep(0.0, 0.024, edgeDistY);
+                    float vig = mix(1.0, vigX * vigY, sScale);
+                    return outCol * vig;
                 }
 
                 float readSmoothCue(highp vec2 uv) {
@@ -1613,25 +1764,36 @@ class StereoSurfacePipeline(
 
                     float eyeSign = (isRight ? 1.0 : -1.0) * uSwapEyes;
                     float maxShift = 0.032 * uStrength;
+                    float edgeDistX = min(eyeUv.x, 1.0 - eyeUv.x);
+                    float taper = mix(1.0, smoothstep(0.004, 0.115, edgeDistX), uSoftEdge);
 
                     if (uStyle == 2) {
                         float shift = clamp(maxShift * (0.45 + uConvergence), -0.040, 0.040);
-                        float margin = abs(shift);
+                        float margin = abs(shift) * mix(1.0, 0.20, uSoftEdge);
                         highp vec2 baseUv = vec2(mix(margin, 1.0 - margin, eyeUv.x), eyeUv.y);
-                        gl_FragColor = sampleZoomed(vec2(baseUv.x + eyeSign * shift, baseUv.y));
+                        highp float sx = clamp(baseUv.x + eyeSign * shift * taper, 0.0005, 0.9995);
+                        gl_FragColor = vec4(sampleComfortDirect(vec2(sx, baseUv.y), eyeUv, 0.0), 1.0);
                         return;
                     }
 
-                    float margin = maxShift * 0.62;
+                    float margin = maxShift * mix(0.62, 0.18, uSoftEdge);
                     highp vec2 baseUv = vec2(mix(margin, 1.0 - margin, eyeUv.x), eyeUv.y);
                     float zeroPlane = clamp(0.50 - uConvergence * 0.65, 0.10, 0.90);
 
                     float d = readSmoothCue(baseUv);
-                    highp float sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign, 0.0005, 0.9995);
+                    highp float sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign * taper, 0.0005, 0.9995);
                     d = readSmoothCue(vec2(sx, baseUv.y));
-                    sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign, 0.0005, 0.9995);
+                    sx = clamp(baseUv.x + (d - zeroPlane) * maxShift * eyeSign * taper, 0.0005, 0.9995);
 
-                    gl_FragColor = sampleZoomed(vec2(sx, baseUv.y));
+                    float stretchSoft = 0.0;
+                    if (uSoftEdge > 0.5) {
+                        float dL = readSmoothCue(vec2(max(0.004, baseUv.x - 0.015), baseUv.y));
+                        float dR = readSmoothCue(vec2(min(0.996, baseUv.x + 0.015), baseUv.y));
+                        float stretch = max(0.0, -(dR - dL) * eyeSign) * uStrength;
+                        stretchSoft = smoothstep(0.055, 0.22, stretch) * 0.45;
+                    }
+
+                    gl_FragColor = vec4(sampleComfortDirect(vec2(sx, baseUv.y), eyeUv, stretchSoft), 1.0);
                 }
             """.trimIndent()
         }

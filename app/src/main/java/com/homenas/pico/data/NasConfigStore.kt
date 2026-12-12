@@ -119,6 +119,10 @@ class NasConfigStore(context: Context) {
         get() = prefs.getBoolean(KEY_SWAP_EYES, false)
         set(value) = prefs.edit().putBoolean(KEY_SWAP_EYES, value).apply()
 
+    var stereoSoftEdge: Boolean
+        get() = prefs.getBoolean(KEY_STEREO_SOFT_EDGE, true)
+        set(value) = prefs.edit().putBoolean(KEY_STEREO_SOFT_EDGE, value).apply()
+
     var viewMode: ViewMode
         get() = when (prefs.getString(KEY_VIEW_MODE, ViewMode.GRID.name)) {
             ViewMode.LIST.name -> ViewMode.LIST
@@ -426,6 +430,7 @@ class NasConfigStore(context: Context) {
         private const val KEY_CONVERGENCE = "stereo_convergence"
         private const val KEY_STEREO_STYLE = "stereo_style"
         private const val KEY_SWAP_EYES = "stereo_swap_eyes"
+        private const val KEY_STEREO_SOFT_EDGE = "stereo_soft_edge"
         private const val KEY_VIEW_MODE = "view_mode"
         private const val KEY_ROOM_DIMMING = "room_dimming"
         private const val KEY_PLAY_LOOP_MODE = "play_loop_mode"

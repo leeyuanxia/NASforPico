@@ -481,6 +481,7 @@ fun SpatialMediaScene(
     videoInputFormat: VideoInputFormat,
     resetAngleNonce: Int,
     modifier: Modifier = Modifier,
+    softEdgeEnabled: Boolean = NasAppStore.stereoSoftEdge,
     vrProjectionMode: VrProjectionMode = NasAppStore.vrProjectionMode,
     vrYawOffsetDeg: Float = NasAppStore.vrYawOffsetDeg,
     vrPitchOffsetDeg: Float = NasAppStore.vrPitchOffsetDeg,
@@ -1522,6 +1523,7 @@ fun SpatialMediaScene(
                     swapEyes = swapEyes,
                     inputFormat = videoInputFormat,
                     isVrProjection = activeVrInStage,
+                    softEdgeEnabled = softEdgeEnabled,
                 )
                 if (isVideo) {
                     candidate.updateVideoEnhancements(
@@ -1627,6 +1629,7 @@ fun SpatialMediaScene(
         videoInputFormat,
         isVideo,
         activeVrInStage,
+        softEdgeEnabled,
     ) {
         val holder = activePipeline ?: return@LaunchedEffect
         runCatching {
@@ -1644,6 +1647,7 @@ fun SpatialMediaScene(
             swapEyes = swapEyes,
             inputFormat = videoInputFormat,
             isVrProjection = activeVrInStage,
+            softEdgeEnabled = softEdgeEnabled,
         )
         val pipe = holder.stereoPipeline
         NasAppStore.refreshStereoStatusLabel(
@@ -1744,6 +1748,7 @@ fun SpatialMediaScene(
                             swapEyes = swapEyes,
                             inputFormat = latestVideoInputFormat,
                             isVrProjection = activeVrInStage,
+                            softEdgeEnabled = softEdgeEnabled,
                         )
                         pipe.updateZoomPan(if (activeVrInStage) 1f else imageZoom, if (activeVrInStage) 0f else imagePanX, if (activeVrInStage) 0f else imagePanY)
                         pipe.uploadImageBitmap(bmp)
